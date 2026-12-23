@@ -40,7 +40,7 @@ EOF
     R="$D/upstream/$name"
     # only the pinned commit, not the whole history
     [ -d "$R/.git" ] || { git init -q "$R"; git -C "$R" remote add origin "$url"; }
-    n=$(ls "$ROOT/patches/$name"/*.patch 2>/dev/null | wc -l | tr -d ' ')
+    n=$( (ls "$ROOT/patches/$name"/*.patch 2>/dev/null || true) | wc -l | tr -d ' ')
     if [ "$n" -gt 0 ] && [ "$(git -C "$R" rev-list --count "$commit..izz/patches" 2>/dev/null)" = "$n" ]; then
         echo "$name: $n patches already applied"; continue
     fi
