@@ -1,0 +1,57 @@
+From 839f954445e6f527b2e867ddff82453f7481830e Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 21:12:47 +0200
+Subject: [PATCH] dxil-metal: DXBC vertex SV_Position is [[position,
+ invariant]] with preserveInvariance (D3D cross-PSO position invariance)
+
+---
+ crates/dxil-metal/src/native_dxbc/stage.rs     | 5 ++++-
+ crates/dxil-metal/src/pso_cache.rs             | 2 ++
+ crates/dxil-metal/src/spirv_metal/toolchain.rs | 2 ++
+ 3 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/crates/dxil-metal/src/native_dxbc/stage.rs b/crates/dxil-metal/src/native_dxbc/stage.rs
+index 78edc519..edfe8241 100644
+--- a/crates/dxil-metal/src/native_dxbc/stage.rs
++++ b/crates/dxil-metal/src/native_dxbc/stage.rs
+@@ -173,7 +173,10 @@ impl Stage {
+                 match s.system_value {
+                     1 if s.scalar == Scalar::Float && s.mask == 15 && s.declared_mask == 15 && !position => {
+                         position = true;
+-                        "position".into()
++                        // IZZATscripts: D3D guarantees bit-identical SV_Position for identical vertex code
++                        // across PSOs (depth pre-pass + EQUAL/LESS_EQUAL colour pass). Metal only does with
++                        // `invariant` plus MTLCompileOptions.preserveInvariance.
++                        "position, invariant".into()
+                     }
+                     0 if local != Local::Depth => format!("user({})", s.varying()),
+                     _ => return Err(bad()),
+diff --git a/crates/dxil-metal/src/pso_cache.rs b/crates/dxil-metal/src/pso_cache.rs
+index 38dbdce3..cc3a23d0 100644
+--- a/crates/dxil-metal/src/pso_cache.rs
++++ b/crates/dxil-metal/src/pso_cache.rs
+@@ -1884,6 +1884,8 @@ impl PipelineCache {
+                     if let Some(v) = ver {
+                         opts.setLanguageVersion(v);
+                     }
++                    // Honour `[[position, invariant]]` (D3D position invariance across pipelines).
++                    opts.setPreserveInvariance(true);
+                     if compile_opts.fast_math {
+                         opts.setMathMode(MTLMathMode::Fast);
+                         opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+diff --git a/crates/dxil-metal/src/spirv_metal/toolchain.rs b/crates/dxil-metal/src/spirv_metal/toolchain.rs
+index 1a9a1330..f06a6f24 100644
+--- a/crates/dxil-metal/src/spirv_metal/toolchain.rs
++++ b/crates/dxil-metal/src/spirv_metal/toolchain.rs
+@@ -286,6 +286,8 @@ fn compile_flags(target: Option<MetalTarget>, msl: MslCompileOptions) -> Vec<Str
+         format!("-std={}", msl.std_version),
+         "-O2".into(),
+         "-Wno-unused-variable".into(),
++        // IZZATscripts: honour `[[position, invariant]]` (D3D position invariance across pipelines).
++        "-fpreserve-invariance".into(),
+     ];
+     if let Some(t) = target {
+         flags.extend([
+-- 
+2.54.0 (Apple Git-157)
+

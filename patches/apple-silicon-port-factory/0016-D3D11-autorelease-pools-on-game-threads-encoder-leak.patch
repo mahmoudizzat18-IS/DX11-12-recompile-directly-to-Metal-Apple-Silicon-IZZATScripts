@@ -1,0 +1,140 @@
+From d65f562cebf1b715ed82dce1ce0568c8a78507f9 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 02:52:33 +0200
+Subject: [PATCH] D3D11: autorelease pools on game threads (encoder leak);
+ rename whole small buffer updates instead of GPU copies
+
+---
+ crates/win32-rt/src/d3d11/context.rs   | 52 ++++++++++++++++++++++++++
+ crates/win32-rt/src/d3d11/device.rs    |  2 +-
+ crates/win32-rt/src/d3d11/swapchain.rs |  2 +-
+ 3 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index 057bb0c4..d2693535 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -1700,7 +1700,14 @@ fn sync_cmd_shared_resources(device: &DeviceCore, cmd: &RecordedCmd) {
+     }
+ }
+ 
++/// IZZATscripts: D3D11 commands execute on the game's own threads, which never drain an autorelease
++/// pool; Metal encoders and other autoreleased objects created while recording then live forever
++/// (NSUNSC: ~10M leaked encoders, tens of GB after a few minutes). Each command gets its own pool.
+ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
++    objc2::rc::autoreleasepool(|_| unsafe { exec_recorded_cmd_inner(device, cmd) })
++}
++
++unsafe fn exec_recorded_cmd_inner(device: &DeviceCore, cmd: &RecordedCmd) {
+     sync_cmd_shared_resources(device, cmd);
+     let mut exec = device.imm_exec.lock().unwrap();
+     if let Err(e) = exec.ensure_open() {
+@@ -2056,6 +2063,11 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
++fn update_rename_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("IZZ_UPDATE_RENAME").map_or(true, |v| v != "0"))
++}
++
+ unsafe fn exec_update_subresource_raw(
+     exec: &mut ImmediateExec,
+     dst: &ResourceCore,
+@@ -2080,6 +2092,24 @@ unsafe fn exec_update_subresource_raw(
+         if copy_len == 0 {
+             return Ok(());
+         }
++        // IZZATscripts: a whole-buffer update of a small buffer the GPU never writes is renamed onto a fresh
++        // upload-ring slice (as Map(WRITE_DISCARD) does) instead of a barrier + GPU copy + barrier. Games
++        // update constant buffers before most draws; the copy ended the render pass every time (NSUNSC:
++        // ~500 render passes for ~540 draws per frame). Earlier draws keep the old backing; the ring chunk is
++        // only reused once no resource references it. IZZ_UPDATE_RENAME=0 restores the copy.
++        if dst_off == 0 && copy_len as u64 == dst_w && update_rename_on() {
++            if let ResourceKind::Buffer(d) = &dst.kind {
++                let gpu_written = d.BindFlags & (bind_flag::UNORDERED_ACCESS | bind_flag::STREAM_OUTPUT) != 0;
++                if !gpu_written && d.ByteWidth <= 65_536 && d.MiscFlags == 0 {
++                    let (up, up_off, up_cpu) = exec.alloc_upload_slice(copy_len, 256)?;
++                    std::ptr::copy_nonoverlapping(src_ptr, up_cpu, copy_len);
++                    let old = dst.replace_backing(ResourceBacking { mtl: up.clone(), offset: up_off });
++                    exec.keep_mtl(&old.mtl);
++                    exec.keep_mtl(&up);
++                    return Ok(());
++                }
++            }
++        }
+         let (up, up_off, up_cpu) = exec.alloc_upload_slice(copy_len, 256)?;
+         std::ptr::copy_nonoverlapping(src_ptr, up_cpu, copy_len);
+         exec.cl.barrier();
+@@ -5936,6 +5966,7 @@ unsafe extern "win64" fn clear_view(
+ /// diagnostics (in particular shader conversion and cache-only failures).
+ /// A missing count uses DrawAuto's stream-output cursor. Capture can run
+ /// without rasterization, e.g. when the guest has no active viewport.
++#[allow(clippy::too_many_arguments)]
+ pub(crate) unsafe fn draw_immediate(
+     ctx: &D3d11Context,
+     indexed_start: Option<u32>,
+@@ -5945,6 +5976,23 @@ pub(crate) unsafe fn draw_immediate(
+     base_vertex: i32,
+     start_instance: u32,
+     rasterize: bool,
++) -> Result<(), String> {
++    // IZZATscripts: drain Metal autoreleased objects created by this draw (see exec_recorded_cmd).
++    objc2::rc::autoreleasepool(|_| unsafe {
++        draw_immediate_inner(ctx, indexed_start, count, instances, start_vertex, base_vertex, start_instance, rasterize)
++    })
++}
++
++#[allow(clippy::too_many_arguments)]
++unsafe fn draw_immediate_inner(
++    ctx: &D3d11Context,
++    indexed_start: Option<u32>,
++    count: Option<u32>,
++    instances: u32,
++    start_vertex: u32,
++    base_vertex: i32,
++    start_instance: u32,
++    rasterize: bool,
+ ) -> Result<(), String> {
+     debug_assert!(!ctx.deferred);
+     let mut st = ctx.state.lock().unwrap();
+@@ -6064,6 +6112,10 @@ unsafe extern "win64" fn draw_indexed_instanced(
+ }
+ 
+ unsafe extern "win64" fn dispatch(this: PCtx, x: u32, y: u32, z: u32) {
++    objc2::rc::autoreleasepool(|_| unsafe { dispatch_inner(this, x, y, z) })
++}
++
++unsafe fn dispatch_inner(this: PCtx, x: u32, y: u32, z: u32) {
+     let ctx = Obj::get(this);
+     if ctx.deferred {
+         let st = Box::new(ctx.state.lock().unwrap().snapshot_for_draw());
+diff --git a/crates/win32-rt/src/d3d11/device.rs b/crates/win32-rt/src/d3d11/device.rs
+index a1add603..371f988a 100644
+--- a/crates/win32-rt/src/d3d11/device.rs
++++ b/crates/win32-rt/src/d3d11/device.rs
+@@ -283,7 +283,7 @@ impl DeviceCore {
+ 
+     /// Submit all recorded immediate commands to the Metal 4 queue.
+     pub fn flush_immediate(&self) -> u64 {
+-        self.imm_exec.lock().unwrap().flush()
++        objc2::rc::autoreleasepool(|_| self.imm_exec.lock().unwrap().flush())
+     }
+ 
+     /// Snapshot and reset per-frame immediate execution counters (called on `Present`).
+diff --git a/crates/win32-rt/src/d3d11/swapchain.rs b/crates/win32-rt/src/d3d11/swapchain.rs
+index 0c6029e8..7a6e8e38 100644
+--- a/crates/win32-rt/src/d3d11/swapchain.rs
++++ b/crates/win32-rt/src/d3d11/swapchain.rs
+@@ -363,7 +363,7 @@ unsafe extern "win64" fn get_device_sc(this: PS, riid: *const Guid, out: *mut *m
+ 
+ unsafe fn do_present(this: PS, sync: u32, flags: u32) -> HRESULT {
+     let t0 = crate::hitch::span_begin();
+-    let hr = do_present_inner(this, sync, flags);
++    let hr = objc2::rc::autoreleasepool(|_| do_present_inner(this, sync, flags));
+     crate::hitch::span_end(t0, crate::hitch::SPAN_PRESENT);
+     hr
+ }
+-- 
+2.54.0 (Apple Git-157)
+

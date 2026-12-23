@@ -1,0 +1,105 @@
+From 68f02db5c7d2e2aa7e99fd3c5cf10b74fe32916e Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 03:53:57 +0200
+Subject: [PATCH] Cache network interface check (InternetGetConnectedState
+ spin); opt-in IZZ_EVENT_FRAME_LAG
+
+---
+ crates/win32-rt/src/d3d11/context.rs      | 26 ++++++++++++++++++++---
+ crates/win32-rt/src/d3d11/swapchain.rs    |  3 ++-
+ crates/win32-rt/src/misc/winhttp/state.rs | 19 +++++++++++++++++
+ 3 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index 63b1c5a3..e9cf4e6d 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -6291,6 +6291,18 @@ unsafe extern "win64" fn end_async(this: PCtx, async_ptr: *mut c_void) {
+     Obj::get(this).emit(RecordedCmd::EndQuery(q));
+ }
+ 
++static LAST_PRESENT_TV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Timeline value of the work submitted by the most recent Present.
++pub(crate) fn note_present_tv(tv: u64) {
++    LAST_PRESENT_TV.fetch_max(tv, Ordering::AcqRel);
++}
++
++fn event_frame_lag() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("IZZ_EVENT_FRAME_LAG").is_ok_and(|v| v == "1"))
++}
++
+ fn getdata_block() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| std::env::var("IZZ_GETDATA_BLOCK").is_ok_and(|v| v == "1"))
+@@ -6340,10 +6352,18 @@ unsafe extern "win64" fn get_data(
+         // IZZATscripts: D3D11 GetData never blocks; it reports S_FALSE until the GPU is done. Games that check
+         // a query once per frame and carry on (NSUNSC) were serialized CPU<->GPU by the blocking wait.
+         // IZZ_GETDATA_BLOCK=1 restores the old wait.
+-        if flags & async_getdata_flag::DO_NOT_FLUSH != 0 || !getdata_block() {
+-            return S_FALSE;
++        // IZZ_EVENT_FRAME_LAG=1 (experiment): an EVENT query ended in the current frame reports done once the
++        // GPU has finished everything up to the previous Present, so a game that waits on such a query every
++        // frame can record frame N+1 while the GPU runs frame N instead of serializing CPU and GPU.
++        let lag_ok = q.desc.Query == query_kind::EVENT
++            && event_frame_lag()
++            && ctx.device.queue.timeline.completed() >= target_tv.min(LAST_PRESENT_TV.load(Ordering::Acquire));
++        if !lag_ok {
++            if flags & async_getdata_flag::DO_NOT_FLUSH != 0 || !getdata_block() {
++                return S_FALSE;
++            }
++            ctx.device.queue.timeline.wait_cpu(target_tv, u64::MAX);
+         }
+-        ctx.device.queue.timeline.wait_cpu(target_tv, u64::MAX);
+     }
+     if size > 0 && !data.is_null() {
+         match q.desc.Query {
+diff --git a/crates/win32-rt/src/d3d11/swapchain.rs b/crates/win32-rt/src/d3d11/swapchain.rs
+index 7a6e8e38..7b9ac946 100644
+--- a/crates/win32-rt/src/d3d11/swapchain.rs
++++ b/crates/win32-rt/src/d3d11/swapchain.rs
+@@ -377,7 +377,8 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+         return if s.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK };
+     }
+     // Flush all pending D3D11 immediate context commands onto the shared queue first.
+-    s.device.flush_immediate();
++    let present_tv = s.device.flush_immediate();
++    super::context::note_present_tv(present_tv);
+     if s.device.is_removed() {
+         return DXGI_ERROR_DEVICE_REMOVED;
+     }
+diff --git a/crates/win32-rt/src/misc/winhttp/state.rs b/crates/win32-rt/src/misc/winhttp/state.rs
+index b1cd15d6..e71444a2 100644
+--- a/crates/win32-rt/src/misc/winhttp/state.rs
++++ b/crates/win32-rt/src/misc/winhttp/state.rs
+@@ -326,7 +326,26 @@ pub(super) fn is_offline_mode() -> bool {
+ /// Inspect POSIX network interfaces via `libc::getifaddrs` (macOS + iOS).
+ /// Returns `true` if at least one non-loopback `IFF_UP | IFF_RUNNING` interface
+ /// has an assigned IPv4 or IPv6 address.
++/// IZZATscripts: cached for 1 s. Games poll InternetGetConnectedState in a tight loop (NSUNSC kept a whole core
++/// busy in getifaddrs/sysctl); interface state does not need sub-second freshness.
+ pub(super) fn has_active_network_interface() -> bool {
++    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
++    static AT_MS: AtomicU64 = AtomicU64::new(0);
++    static VAL: AtomicU8 = AtomicU8::new(2);
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| d.as_millis() as u64);
++    let v = VAL.load(Ordering::Acquire);
++    if v != 2 && now.saturating_sub(AT_MS.load(Ordering::Acquire)) < 1000 {
++        return v == 1;
++    }
++    let fresh = has_active_network_interface_uncached();
++    VAL.store(fresh as u8, Ordering::Release);
++    AT_MS.store(now, Ordering::Release);
++    fresh
++}
++
++fn has_active_network_interface_uncached() -> bool {
+     unsafe {
+         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+         if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+-- 
+2.54.0 (Apple Git-157)
+

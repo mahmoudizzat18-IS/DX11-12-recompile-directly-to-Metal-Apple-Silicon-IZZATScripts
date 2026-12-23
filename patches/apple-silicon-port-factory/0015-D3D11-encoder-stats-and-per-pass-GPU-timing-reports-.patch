@@ -1,0 +1,37 @@
+From cf89c37e67907086e91660f97c2f66d84f6ab261 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 02:32:27 +0200
+Subject: [PATCH] D3D11: encoder stats and per-pass GPU timing reports at
+ present
+
+---
+ crates/win32-rt/src/d3d11/swapchain.rs | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/crates/win32-rt/src/d3d11/swapchain.rs b/crates/win32-rt/src/d3d11/swapchain.rs
+index 1fc056c0..0c6029e8 100644
+--- a/crates/win32-rt/src/d3d11/swapchain.rs
++++ b/crates/win32-rt/src/d3d11/swapchain.rs
+@@ -419,6 +419,19 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+             // IZZATscripts: F10 frame trace (IZZ_FRAME_TRACE).
+             super::frame_trace::on_present(n.into());
+             super::frame_trace::perf_on_present(n.into(), fstats.draws);
++            // IZZATscripts: encoder / per-pass GPU timing reports (PORT_ENC_STATS, PORT_PASS_TIMING), as D3D12 does.
++            {
++                let n64: u64 = n.into();
++                if n64 % 600 == 0 && d3d12_metal::metal::encstats::enabled() {
++                    d3d12_metal::metal::encstats::dump(600);
++                }
++                if d3d12_metal::metal::passtiming::enabled() {
++                    d3d12_metal::metal::passtiming::frame_mark();
++                    if n64 % 600 == 0 && d3d12_metal::metal::passtiming::env_enabled() {
++                        d3d12_metal::metal::passtiming::dump(600);
++                    }
++                }
++            }
+             if fstats.draws >= 256 {
+                 log::info!(
+                     target: "d3d",
+-- 
+2.54.0 (Apple Git-157)
+

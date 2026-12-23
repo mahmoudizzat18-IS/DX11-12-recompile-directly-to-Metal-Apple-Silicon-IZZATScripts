@@ -1,0 +1,142 @@
+From c0a5b1ba5ccaf0a8c1c2170ff688454fb167e94e Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Mon, 21 Dec 2026 02:28:54 +0200
+Subject: [PATCH] D3D11: read->write transitions before clears and
+ render-target binds (WAR race without legacy barriers); IZZ_NO_DEFER_CLEARS
+ switch
+
+---
+ .../d3d12-metal/src/metal/cmdlist/clears.rs   | 17 +++++--
+ crates/win32-rt/src/d3d11/context.rs          | 45 +++++++++++++++++++
+ 2 files changed, 58 insertions(+), 4 deletions(-)
+
+diff --git a/crates/d3d12-metal/src/metal/cmdlist/clears.rs b/crates/d3d12-metal/src/metal/cmdlist/clears.rs
+index de795218..5f0a8dd6 100644
+--- a/crates/d3d12-metal/src/metal/cmdlist/clears.rs
++++ b/crates/d3d12-metal/src/metal/cmdlist/clears.rs
+@@ -2,6 +2,15 @@
+ //! and shared utility compute dispatches.
+ 
+ use super::opts::{barrier_masks, barrier_tight_stages, legacy_barriers};
++
++/// IZZATscripts: whole-view clears are deferred and folded into a later pass unless legacy barriers are on.
++/// The deferral raced in NSUNSC's ultimate-jutsu effect (clear 64x64 mask, draw it, sample it full screen →
++/// whole screen black; tests/d3d11/10_mask_chain). IZZ_NO_DEFER_CLEARS=1 clears immediately and keeps every
++/// other barrier optimization.
++fn clear_defer_allowed() -> bool {
++    static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    !legacy_barriers() && !*NO.get_or_init(|| std::env::var("IZZ_NO_DEFER_CLEARS").is_ok_and(|v| v == "1"))
++}
+ use super::state::{
+     available_slices, layered, merge_req_for_after, ClearKind, Encoder, FullWhy, OblKind,
+     PendingClear, TargetView, COMPUTE_STAGES, PRE_RASTER, STAGE_BITS, STAGE_BLIT, STAGE_DISPATCH,
+@@ -1441,10 +1450,10 @@ impl CommandList {
+         }
+         self.placed_access(r);
+         let slices = v.slices.max(1) as usize;
+-        if rects.is_empty() && slices == 1 && !legacy_barriers() {
++        if rects.is_empty() && slices == 1 && clear_defer_allowed() {
+             return self.defer_clear(*v, ClearKind::Color(color));
+         }
+-        if rects.is_empty() && !legacy_barriers() {
++        if rects.is_empty() && clear_defer_allowed() {
+             if let Some(item) = Self::compute_clear_item(v, color, slices as u32) {
+                 let res = v.resource;
+                 self.flush_clears(&stats::c::cf_rect, |p| p.view.resource == res)?;
+@@ -1611,14 +1620,14 @@ impl CommandList {
+             return Ok(());
+         }
+         let slices = v.slices.max(1) as usize;
+-        if rects.is_empty() && slices == 1 && !legacy_barriers() {
++        if rects.is_empty() && slices == 1 && clear_defer_allowed() {
+             return self.defer_clear(
+                 *v,
+                 ClearKind::DepthStencil { depth: d_val, stencil: s_val },
+             );
+         }
+         if rects.is_empty()
+-            && !legacy_barriers()
++            && clear_defer_allowed()
+             && (self.opts.opt_clear_pass_fold_v2 || self.clear_isolate_active())
+             && layered(&tex)
+             && slices <= 64
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index f421a9dc..e6fc33ac 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -1734,6 +1734,7 @@ unsafe fn exec_recorded_cmd_inner(device: &DeviceCore, cmd: &RecordedCmd) {
+             match rtv.target_view() {
+                 Ok((mtl, tv)) => {
+                     exec.keep_mtl(&mtl);
++                    read_to_write(&mut exec, &rtv.resource, &mtl, gpu_state::RENDER_TARGET);
+                     if let Err(e) = exec.cl.clear_rtv(&tv, *color, rects) {
+                         log::warn!(target: "d3d", "d3d11 ClearRenderTargetView: {e}");
+                     } else {
+@@ -1748,6 +1749,7 @@ unsafe fn exec_recorded_cmd_inner(device: &DeviceCore, cmd: &RecordedCmd) {
+             match dsv.target_view() {
+                 Ok((mtl, tv)) => {
+                     exec.keep_mtl(&mtl);
++                    read_to_write(&mut exec, &dsv.resource, &mtl, gpu_state::DEPTH_WRITE);
+                     if let Err(e) = exec.cl.clear_dsv(&tv, *flags & clear_flag::DEPTH != 0, *depth, *flags & clear_flag::STENCIL != 0, *stencil, rects) {
+                         log::warn!(target: "d3d", "d3d11 ClearDepthStencilView: {e}");
+                     } else {
+@@ -2195,6 +2197,33 @@ unsafe fn exec_update_subresource_raw(
+     Ok(())
+ }
+ 
++fn rt_war_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("IZZ_RT_WAR_BARRIER").map_or(true, |v| v != "0"))
++}
++
++/// Queue a read -> write transition if `res` was last used as a read-only resource.
++fn push_read_to_write(res: &ResourceCore, write_state: u32, out: &mut Vec<Barrier>) {
++    let prev = res.last_gpu_state.load(Ordering::Acquire);
++    if prev != gpu_state::COMMON && (prev & gpu_state::WRITE_MASK) == 0 {
++        let mtl = res.current_mtl();
++        out.push(Barrier::Transition(Arc::as_ptr(&mtl) as usize, prev, write_state));
++        res.last_gpu_state.store(write_state, Ordering::Release);
++    }
++}
++
++/// Same, emitted immediately (clears).
++fn read_to_write(exec: &mut ImmediateExec, res: &ResourceCore, mtl: &Arc<MtlResource>, write_state: u32) {
++    if !rt_war_on() {
++        return;
++    }
++    let prev = res.last_gpu_state.load(Ordering::Acquire);
++    if prev != gpu_state::COMMON && (prev & gpu_state::WRITE_MASK) == 0 {
++        exec.cl.barrier_list(&[Barrier::Transition(Arc::as_ptr(mtl) as usize, prev, write_state)]);
++        res.last_gpu_state.store(write_state, Ordering::Release);
++    }
++}
++
+ unsafe fn prepare_gfx_draw(
+     device: &DeviceCore,
+     exec: &mut ImmediateExec,
+@@ -2389,6 +2418,22 @@ unsafe fn prepare_gfx_draw(
+             arg_res.last_gpu_state.store(gpu_state::INDIRECT_ARGUMENT, Ordering::Release);
+         }
+     }
++    // IZZATscripts: read -> write. A render target / writable depth last used as a shader resource needs
++    // its earlier readers finished before this pass writes it (Metal 4 has no automatic hazard tracking;
++    // only legacy full barriers covered it). NSUNSC reuses small mask targets: sampled full screen, then
++    // cleared and redrawn for the next effect → whole-screen black flashes (tests/d3d11/10_mask_chain).
++    if rt_war_on() {
++        for slot in &st.rtvs[..max_rt] {
++            if let Some(rtv) = &slot.rtv {
++                push_read_to_write(&rtv.resource, gpu_state::RENDER_TARGET, &mut exec.scratch_barriers);
++            }
++        }
++        if let Some(dsv) = &st.dsv {
++            if dsv.desc.Flags & 0x1 == 0 {
++                push_read_to_write(&dsv.resource, gpu_state::DEPTH_WRITE, &mut exec.scratch_barriers);
++            }
++        }
++    }
+     if !exec.scratch_barriers.is_empty() {
+         exec.cl.barrier_list(&exec.scratch_barriers);
+     }
+-- 
+2.54.0 (Apple Git-157)
+

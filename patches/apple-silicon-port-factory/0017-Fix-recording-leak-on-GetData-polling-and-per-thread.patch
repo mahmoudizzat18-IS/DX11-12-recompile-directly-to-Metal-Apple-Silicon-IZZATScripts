@@ -1,0 +1,111 @@
+From b32507df3d796eb0587a4cc73be81b823758a7a5 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 03:30:50 +0200
+Subject: [PATCH] Fix recording leak on GetData polling and per-thread signal
+ stack leak; non-blocking D3D11 GetData
+
+---
+ .../src/metal/native/submission.rs            |  8 +++--
+ crates/port-loader/src/signals.rs             | 30 +++++++++++++++++++
+ crates/win32-rt/src/d3d11/context.rs          | 10 ++++++-
+ 3 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/crates/d3d12-metal/src/metal/native/submission.rs b/crates/d3d12-metal/src/metal/native/submission.rs
+index 2c314bc5..d9ff87e0 100644
+--- a/crates/d3d12-metal/src/metal/native/submission.rs
++++ b/crates/d3d12-metal/src/metal/native/submission.rs
+@@ -57,13 +57,17 @@ fn associate(cb: &MtlCommandBuffer, obj: *mut AnyObject) {
+ }
+ 
+ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
+-    unsafe {
++    // IZZATscripts: a getter on an atomic RETAIN association returns the object retained *and
++    // autoreleased*. Callers on game threads (D3D11 GetData polling, NSUNSC) never drain a pool, so each
++    // lookup leaked one reference and the recording (plan, checks, steps: ~1 MB each) was never freed.
++    // Drain the getter's autorelease here; the returned Retained holds its own reference.
++    objc2::rc::autoreleasepool(|_| unsafe {
+         let obj = ffi::objc_getAssociatedObject(
+             (cb as *const MtlCommandBuffer).cast(),
+             (&raw const KEY).cast(),
+         );
+         Retained::retain(obj.cast_mut().cast())
+-    }
++    })
+ }
+ 
+ // Called only after the whole native batch wins admission and before it
+diff --git a/crates/port-loader/src/signals.rs b/crates/port-loader/src/signals.rs
+index 6cc89540..f1500d56 100644
+--- a/crates/port-loader/src/signals.rs
++++ b/crates/port-loader/src/signals.rs
+@@ -49,9 +49,39 @@ pub fn install_altstack() {
+         }
+         let ss = libc::stack_t { ss_sp: mem, ss_size: ALT_STACK, ss_flags: 0 };
+         libc::sigaltstack(&ss, std::ptr::null_mut());
++        // IZZATscripts: unmap it when the thread exits. Games start short-lived threads all the time
++        // (NSUNSC: ~50/min), and each leaked its 2 MB stack.
++        ALT_STACK_OWNER.with(|o| {
++            let old = o.0.replace(mem);
++            if !old.is_null() {
++                libc::munmap(old, ALT_STACK);
++            }
++        });
+     }
+ }
+ 
++struct AltStackOwner(std::cell::Cell<*mut libc::c_void>);
++
++impl Drop for AltStackOwner {
++    fn drop(&mut self) {
++        let mem = self.0.get();
++        if mem.is_null() {
++            return;
++        }
++        unsafe {
++            let off = libc::stack_t { ss_sp: std::ptr::null_mut(), ss_size: 0, ss_flags: libc::SS_DISABLE };
++            // Only unmap if the stack could be disabled (fails while a handler runs on it).
++            if libc::sigaltstack(&off, std::ptr::null_mut()) == 0 {
++                libc::munmap(mem, ALT_STACK);
++            }
++        }
++    }
++}
++
++thread_local! {
++    static ALT_STACK_OWNER: AltStackOwner = const { AltStackOwner(std::cell::Cell::new(std::ptr::null_mut())) };
++}
++
+ pub fn install_handlers() {
+     if INSTALLED.swap(true, Ordering::AcqRel) {
+         return;
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index d2693535..63b1c5a3 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -6291,6 +6291,11 @@ unsafe extern "win64" fn end_async(this: PCtx, async_ptr: *mut c_void) {
+     Obj::get(this).emit(RecordedCmd::EndQuery(q));
+ }
+ 
++fn getdata_block() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("IZZ_GETDATA_BLOCK").is_ok_and(|v| v == "1"))
++}
++
+ unsafe extern "win64" fn get_data(
+     this: PCtx,
+     async_ptr: *mut c_void,
+@@ -6332,7 +6337,10 @@ unsafe extern "win64" fn get_data(
+         tv
+     };
+     if ctx.device.queue.timeline.completed() < target_tv {
+-        if flags & async_getdata_flag::DO_NOT_FLUSH != 0 {
++        // IZZATscripts: D3D11 GetData never blocks; it reports S_FALSE until the GPU is done. Games that check
++        // a query once per frame and carry on (NSUNSC) were serialized CPU<->GPU by the blocking wait.
++        // IZZ_GETDATA_BLOCK=1 restores the old wait.
++        if flags & async_getdata_flag::DO_NOT_FLUSH != 0 || !getdata_block() {
+             return S_FALSE;
+         }
+         ctx.device.queue.timeline.wait_cpu(target_tv, u64::MAX);
+-- 
+2.54.0 (Apple Git-157)
+

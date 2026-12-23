@@ -1,0 +1,32 @@
+From 49993d2cea0cc195090c306d7c817059e5dc97cb Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 20:24:43 +0200
+Subject: [PATCH] d3d12-metal native: admit DXBC non-comparison reads of the
+ D32S8 depth plane
+
+---
+ crates/d3d12-metal/src/metal/native/validate.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/d3d12-metal/src/metal/native/validate.rs b/crates/d3d12-metal/src/metal/native/validate.rs
+index 7b1d5e13..f47ff4bd 100644
+--- a/crates/d3d12-metal/src/metal/native/validate.rs
++++ b/crates/d3d12-metal/src/metal/native/validate.rs
+@@ -886,7 +886,13 @@ impl Check {
+                         (22, Some(5)) => !a.comparison && !a.sampled && a.texel_load,
+                         _ => false,
+                     };
+-                    if self.producer != dxil_metal::ShaderProducer::NativeDxil
++                    // IZZATscripts: DXBC token shaders already read plain D32 depth through an
++                    // ordinary 2D float SRV. The D32S8 depth plane (dxgi 21) is the same read on a
++                    // checked depth view, so admit it for non-comparison access. Stencil stays DXIL-only.
++                    let dxbc_depth_plane = self.producer == dxil_metal::ShaderProducer::NativeDxbc
++                        && *dxgi == 21
++                        && !a.comparison;
++                    if (self.producer != dxil_metal::ShaderProducer::NativeDxil && !dxbc_depth_plane)
+                         || !matches!(self.stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment)
+                         || a.class != Class::Srv
+                         || !a.read
+-- 
+2.54.0 (Apple Git-157)
+

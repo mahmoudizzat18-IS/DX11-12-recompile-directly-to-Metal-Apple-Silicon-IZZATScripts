@@ -1,0 +1,85 @@
+From 9b9e1c671e77aebeef4c16aa1f06bcd7d869aca7 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 02:20:14 +0200
+Subject: [PATCH] D3D11: IZZ_PERF_LOG per-frame CSV (frame time, GPU busy,
+ draws)
+
+---
+ crates/win32-rt/src/d3d11/frame_trace.rs | 51 ++++++++++++++++++++++++
+ crates/win32-rt/src/d3d11/swapchain.rs   |  1 +
+ 2 files changed, 52 insertions(+)
+
+diff --git a/crates/win32-rt/src/d3d11/frame_trace.rs b/crates/win32-rt/src/d3d11/frame_trace.rs
+index a87720e8..07617265 100644
+--- a/crates/win32-rt/src/d3d11/frame_trace.rs
++++ b/crates/win32-rt/src/d3d11/frame_trace.rs
+@@ -318,3 +318,54 @@ fn snaps_on_present(frame: u64, ending: bool) {
+         write_snaps();
+     }
+ }
++
++// ---- per-frame performance CSV (`IZZ_PERF_LOG=<file>`): frame, elapsed_ms, frame_ms, gpu_busy_ms, draws.
++// gpu_busy_ms is the Direct-queue GPU busy time accumulated during that frame (Metal completion timestamps).
++
++struct Perf {
++    w: std::io::BufWriter<std::fs::File>,
++    t0: std::time::Instant,
++    prev: std::time::Instant,
++    prev_busy: u64,
++}
++
++static PERF: Mutex<Option<Perf>> = Mutex::new(None);
++
++fn perf_path() -> Option<&'static str> {
++    static P: OnceLock<Option<String>> = OnceLock::new();
++    P.get_or_init(|| std::env::var("IZZ_PERF_LOG").ok().filter(|v| !v.is_empty())).as_deref()
++}
++
++pub fn perf_on_present(frame: u64, draws: u64) {
++    let Some(path) = perf_path() else { return };
++    let mut g = PERF.lock().unwrap();
++    let now = std::time::Instant::now();
++    if g.is_none() {
++        d3d12_metal::metal::queue::enable_perf_meter();
++        if let Ok(f) = std::fs::File::create(path) {
++            let mut w = std::io::BufWriter::new(f);
++            let _ = writeln!(w, "frame,elapsed_ms,frame_ms,gpu_busy_ms,draws");
++            let busy = d3d12_metal::metal::queue::perf_meter_total_busy_ns().unwrap_or(0);
++            *g = Some(Perf { w, t0: now, prev: now, prev_busy: busy });
++        }
++        return;
++    }
++    let p = g.as_mut().unwrap();
++    let busy = d3d12_metal::metal::queue::perf_meter_total_busy_ns();
++    let gpu = busy.map(|b| {
++        let d = b.saturating_sub(p.prev_busy);
++        p.prev_busy = b;
++        format!("{:.3}", d as f64 / 1e6)
++    });
++    let _ = writeln!(
++        p.w,
++        "{frame},{:.3},{:.3},{},{draws}",
++        now.duration_since(p.t0).as_secs_f64() * 1e3,
++        now.duration_since(p.prev).as_secs_f64() * 1e3,
++        gpu.unwrap_or_default()
++    );
++    p.prev = now;
++    if frame % 120 == 0 {
++        let _ = p.w.flush();
++    }
++}
+diff --git a/crates/win32-rt/src/d3d11/swapchain.rs b/crates/win32-rt/src/d3d11/swapchain.rs
+index 70b25949..1fc056c0 100644
+--- a/crates/win32-rt/src/d3d11/swapchain.rs
++++ b/crates/win32-rt/src/d3d11/swapchain.rs
+@@ -418,6 +418,7 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+             let n = s.presents.fetch_add(1, Ordering::AcqRel) + 1;
+             // IZZATscripts: F10 frame trace (IZZ_FRAME_TRACE).
+             super::frame_trace::on_present(n.into());
++            super::frame_trace::perf_on_present(n.into(), fstats.draws);
+             if fstats.draws >= 256 {
+                 log::info!(
+                     target: "d3d",
+-- 
+2.54.0 (Apple Git-157)
+

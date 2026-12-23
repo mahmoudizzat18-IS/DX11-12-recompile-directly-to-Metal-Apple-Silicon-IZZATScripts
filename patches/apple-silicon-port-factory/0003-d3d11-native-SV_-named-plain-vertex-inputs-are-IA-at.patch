@@ -1,0 +1,77 @@
+From dc3b8d6dfc7979975aed3c4a693241e4cdb55974 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 20:09:17 +0200
+Subject: [PATCH] d3d11/native: SV_-named plain vertex inputs are IA
+ attributes; DXBC bias/aniso check limited to float16/packed images
+
+---
+ crates/d3d12-metal/src/metal/native/packed_filter.rs     | 7 +++++--
+ crates/d3d12-metal/src/metal/pipeline/graphics/native.rs | 5 ++++-
+ crates/dxil-metal/src/native_dxil/geometry/fetch.rs      | 7 ++++---
+ 3 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/crates/d3d12-metal/src/metal/native/packed_filter.rs b/crates/d3d12-metal/src/metal/native/packed_filter.rs
+index 3e9591eb..7baffbae 100644
+--- a/crates/d3d12-metal/src/metal/native/packed_filter.rs
++++ b/crates/d3d12-metal/src/metal/native/packed_filter.rs
+@@ -269,9 +269,12 @@ impl Uses {
+             let error = states
+                 .bias_or_aniso
+                 .then_some("DXBC sampler bias or anisotropy requires a checked float16 pair");
++            // IZZATscripts: ordinary formats keep the DXBC hardware path, which applies the
++            // sampler's MipLODBias in the shader (resource_msl.rs) and leaves anisotropy to the
++            // Metal sampler. Only float16 and packed images need the checked software pair.
+             Policy {
+-                other: error,
+                 packed: error,
++                half: error,
+                 ..Policy::default()
+             }
+         } else {
+@@ -284,7 +287,7 @@ impl Uses {
+         // point spatial on a single-level view with a linear mip sampler.
+         // An old library still has to meet every hardware LOD restriction.
+         if !a.float16_filter {
+-            p.half = p.other;
++            p.half = p.half.or(p.other);
+         }
+         let error = if !a.float16_filter {
+             Some(rebuild)
+diff --git a/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs b/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
+index 71bf9df5..49f00b48 100644
+--- a/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
++++ b/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
+@@ -351,7 +351,10 @@ fn vertex_inputs(
+         if p.register >= 32 {
+             return Err(format!("invalid vertex register for {p:?}"));
+         }
+-        if !ordinary(p) {
++        // Only VertexID/InstanceID carry a system value on vertex inputs. An `SV_`-named input with
++        // system_value_type 0 (e.g. `SV_Position` fed from the vertex buffer) is an ordinary attribute
++        // matched to the input layout by name, as on Windows.
++        if p.system_value_type != 0 {
+             if !(p.component_type == UINT
+                 && p.mask == 1
+                 && ((p.system_value_type == 6 && p.matches("SV_VertexID", 0))
+diff --git a/crates/dxil-metal/src/native_dxil/geometry/fetch.rs b/crates/dxil-metal/src/native_dxil/geometry/fetch.rs
+index 3fa0cf4a..be867283 100644
+--- a/crates/dxil-metal/src/native_dxil/geometry/fetch.rs
++++ b/crates/dxil-metal/src/native_dxil/geometry/fetch.rs
+@@ -118,10 +118,11 @@ impl VertexFetch {
+         let mut linked = Vec::with_capacity(inputs.len());
+         let mut unsupported_system = None;
+         for p in inputs {
++            // `SV_`-named inputs with system_value_type 0 are ordinary IA attributes (D3D behaviour);
++            // VertexID/InstanceID are still recognised by name.
+             if p.system_value_type != 0
+-                || p.semantic_name
+-                    .get(..3)
+-                    .is_some_and(|s| s.eq_ignore_ascii_case("SV_"))
++                || p.matches("SV_VertexID", 0)
++                || p.matches("SV_InstanceID", 0)
+             {
+                 let system = if p.matches("SV_VertexID", 0) {
+                     6
+-- 
+2.54.0 (Apple Git-157)
+

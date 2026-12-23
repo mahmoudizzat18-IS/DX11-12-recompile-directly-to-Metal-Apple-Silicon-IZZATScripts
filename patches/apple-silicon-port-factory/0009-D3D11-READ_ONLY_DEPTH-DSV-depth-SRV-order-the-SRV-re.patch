@@ -1,0 +1,70 @@
+From 714edb767319342b580198bfef8bb35eed60f418 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 22:05:07 +0200
+Subject: [PATCH] =?UTF-8?q?D3D11:=20READ=5FONLY=5FDEPTH=20DSV=20+=20depth?=
+ =?UTF-8?q?=20SRV=20=E2=80=94=20order=20the=20SRV=20read=20after=20depth?=
+ =?UTF-8?q?=20writes;=20admit=20RO-depth=20attachment=20when=20the=20PSO?=
+ =?UTF-8?q?=20writes=20no=20stencil?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ crates/d3d12-metal/src/metal/cmdlist/native.rs |  9 ++++++++-
+ crates/win32-rt/src/d3d11/context.rs           | 13 ++++++++++---
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/crates/d3d12-metal/src/metal/cmdlist/native.rs b/crates/d3d12-metal/src/metal/cmdlist/native.rs
+index 8a665642..25cc8194 100644
+--- a/crates/d3d12-metal/src/metal/cmdlist/native.rs
++++ b/crates/d3d12-metal/src/metal/cmdlist/native.rs
+@@ -43,7 +43,14 @@ fn read_only_dsv(
+         && matches!(state, NativeDepth::TestOnly | NativeDepth::Unused)
+         && matches!(r.desc.Format, 19 | 39 | 53)
+         && samples == 1;
+-    let flagged = depth_flag && (r.mtl_format != MTLPixelFormat::Depth32Float_Stencil8 || stencil_flag);
++    // IZZATscripts: with a READ_ONLY_DEPTH view, a pipeline whose effective state writes no stencil
++    // leaves the combined texture unmodified, exactly like a view flagged read-only on both planes.
++    let no_stencil_writes = matches!(
++        state,
++        NativeDepth::TestOnly | NativeDepth::Unused | NativeDepth::Writes { stencil: false, .. }
++    );
++    let flagged = depth_flag
++        && (r.mtl_format != MTLPixelFormat::Depth32Float_Stencil8 || stencil_flag || no_stencil_writes);
+     Ok(flagged || test_only)
+ }
+ 
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index 0ba57147..dfac6dc3 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -2250,7 +2250,12 @@ unsafe fn prepare_gfx_draw(
+         let dsv_view = match &st.dsv {
+             Some(dsv) => {
+                 let (mtl, tv) = dsv.target_view()?;
+-                exec.scratch_attached.push(Arc::as_ptr(&mtl) as usize);
++                // IZZATscripts: a READ_ONLY_DEPTH DSV may be bound together with an SRV of the same
++                // depth (soft particles, glows). D3D11 orders that read after earlier depth writes, so
++                // it must not count as an attached writer that suppresses the SRV transition.
++                if dsv.desc.Flags & 0x1 == 0 {
++                    exec.scratch_attached.push(Arc::as_ptr(&mtl) as usize);
++                }
+                 exec.keep_mtl(&mtl);
+                 Some(tv)
+             }
+@@ -2348,8 +2353,10 @@ unsafe fn prepare_gfx_draw(
+         }
+     }
+     if let Some(dsv) = &st.dsv {
+-        let read_only_both = (dsv.desc.Flags & 0x3) == 0x3;
+-        if !read_only_both && dsv.resource.last_gpu_state.load(Ordering::Acquire) != gpu_state::DEPTH_WRITE {
++        // IZZATscripts: the depth plane is what depth SRVs read, so a READ_ONLY_DEPTH view (even with
++        // writable stencil) does not make the resource a pending depth write.
++        let read_only_depth = dsv.desc.Flags & 0x1 != 0;
++        if !read_only_depth && dsv.resource.last_gpu_state.load(Ordering::Acquire) != gpu_state::DEPTH_WRITE {
+             dsv.resource.last_gpu_state.store(gpu_state::DEPTH_WRITE, Ordering::Release);
+         }
+     }
+-- 
+2.54.0 (Apple Git-157)
+

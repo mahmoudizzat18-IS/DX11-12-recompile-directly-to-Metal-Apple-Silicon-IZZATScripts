@@ -1,0 +1,4 @@
+#!/bin/bash
+# izz — game intake (analyze) and native launch (run). See tools/izz.py.
+. "$(dirname "$0")/env.sh" || exit 1
+exec "$IZZ_DEV/venv/bin/python" -I "$IZZ_ROOT/tools/izz.py" "$@"

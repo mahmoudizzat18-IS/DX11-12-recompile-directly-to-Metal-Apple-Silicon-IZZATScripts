@@ -1,0 +1,17 @@
+# Heavy trees live in the APFS image, never in git
+/dev
+/dev.sparsebundle/
+# macOS / exFAT metadata
+._*
+.DS_Store
+# Anything derived from a user's game
+/output/
+/game-input/
+*.exe
+*.dll
+*.pdb
+*.dxil
+*.cso
+*.ppm
+/Games/
+dist/

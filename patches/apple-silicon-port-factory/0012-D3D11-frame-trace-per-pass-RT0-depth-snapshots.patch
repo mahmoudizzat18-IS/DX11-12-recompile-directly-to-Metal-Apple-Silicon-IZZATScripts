@@ -1,0 +1,188 @@
+From b0cd4d54346804a18fc3173a32d130258a49322b Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 01:22:55 +0200
+Subject: [PATCH] D3D11 frame trace: per-pass RT0/depth snapshots
+
+---
+ crates/win32-rt/src/d3d11/context.rs     |   6 +
+ crates/win32-rt/src/d3d11/frame_trace.rs | 136 +++++++++++++++++++++++
+ 2 files changed, 142 insertions(+)
+
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index 59c0f3ae..a9ef8c62 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -3779,6 +3779,12 @@ unsafe fn exec_draw(
+         if indexed_start.is_some() { "DrawIndexed" } else { "Draw" }, st,
+         format!("n{count} inst{instances} start{} base{base_vertex}", indexed_start.unwrap_or(start_vertex)),
+     ));
++    if super::frame_trace::active() {
++        for m in super::frame_trace::pass_boundary(&mut exec.cl, st) {
++            exec.keep_mtl(&m);
++        }
++        exec.has_work = true;
++    }
+ 
+     let so_layout = st.gs.as_ref().and_then(|g| g.stream_output.as_ref());
+     let rasterization_disabled = !allow_rasterization || so_layout.is_some_and(|so| so.rasterization_disabled);
+diff --git a/crates/win32-rt/src/d3d11/frame_trace.rs b/crates/win32-rt/src/d3d11/frame_trace.rs
+index 1c55a3b1..a87720e8 100644
+--- a/crates/win32-rt/src/d3d11/frame_trace.rs
++++ b/crates/win32-rt/src/d3d11/frame_trace.rs
+@@ -38,6 +38,7 @@ fn f10() -> bool {
+ /// Called once per swapchain present (frame boundary).
+ pub fn on_present(frame: u64) {
+     let Some(d) = dir() else { return };
++    snaps_on_present(frame, false);
+     match PHASE.load(Ordering::Relaxed) {
+         0 => {
+             let trig = format!("{d}/trigger");
+@@ -62,6 +63,7 @@ pub fn on_present(frame: u64) {
+                 let _ = writeln!(w, "# end of frame (present #{frame}), {} events", SEQ.load(Ordering::Relaxed));
+                 let _ = w.flush();
+             }
++            snaps_on_present(frame, true);
+             log::info!(target: "d3d", "frame trace: frame written");
+             PHASE.store(3, Ordering::Relaxed);
+         }
+@@ -182,3 +184,137 @@ pub fn draw(kind: &str, st: &ContextState, args: String) -> String {
+     s.push(']');
+     s
+ }
++
++// ---- pass snapshots: when the bound color target 0 or depth view changes during a traced frame, the
++// outgoing pass's RT0 and depth are copied to readback buffers and written as raw files a few presents
++// later (`<dir>/snaps-N/<seq>-<rt|ds>-<id>-<w>x<h>-f<fmt>.raw`, tightly packed). Capped per frame.
++
++use d3d12_metal::layout::PlacedFootprint;
++use d3d12_metal::metal::cmdlist::{CommandList, CopyLoc};
++use d3d12_metal::metal::resource::Resource as MtlResource;
++use d3d12_metal::types::{dim, heap_type, HeapProperties, ResourceDesc};
++use std::sync::atomic::AtomicU64;
++
++struct Snap {
++    path: String,
++    rb: Arc<MtlResource>,
++    row: usize,
++    pitch: usize,
++    h: usize,
++}
++
++static SNAPS: Mutex<Vec<Snap>> = Mutex::new(Vec::new());
++static LAST: Mutex<Option<(Option<Arc<ResourceCore>>, Option<Arc<ResourceCore>>, u32)>> = Mutex::new(None);
++static WRITE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
++fn snap_cap() -> usize {
++    static C: OnceLock<usize> = OnceLock::new();
++    *C.get_or_init(|| std::env::var("IZZ_FRAME_SNAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(160))
++}
++
++fn bpp(fmt: u32) -> Option<u32> {
++    Some(match fmt {
++        1..=4 => 16,
++        9..=14 => 8,
++        15..=18 | 23..=32 | 33..=38 | 39..=47 => 4,
++        19..=22 => 4, // D32S8 family: depth plane read as R32F
++        48..=59 => 2,
++        60..=65 => 1,
++        87..=93 => 4,
++        _ => return None,
++    })
++}
++
++unsafe fn snap_one(cl: &mut CommandList, r: &Arc<ResourceCore>, kind: &str, seq: u32, keep: &mut Vec<Arc<MtlResource>>) {
++    let ResourceKind::Texture2D(t) = &r.kind else { return };
++    if t.SampleDesc.Count != 1 || t.Width < 16 || t.Height < 16 {
++        return;
++    }
++    let Some(b) = bpp(t.Format) else { return };
++    let mut snaps = SNAPS.lock().unwrap();
++    if snaps.len() >= snap_cap() {
++        return;
++    }
++    let depth = matches!(t.Format, 19..=22);
++    let fp_fmt = if depth { 41 } else { t.Format };
++    let row = t.Width as usize * b as usize;
++    let pitch = row.next_multiple_of(256);
++    let total = (pitch * t.Height as usize) as u64;
++    let desc = ResourceDesc { Dimension: dim::BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleCount: 1, Layout: 1, ..Default::default() };
++    let hp = HeapProperties { Type: heap_type::READBACK, ..Default::default() };
++    let Ok(rb) = MtlResource::new_committed_default(&desc, &hp, "izz snap") else { return };
++    let rb = Arc::new(rb);
++    rb.register_ptr();
++    let fp = PlacedFootprint { offset: 0, format: fp_fmt, width: t.Width, height: t.Height, depth: 1, row_pitch: pitch as u32, _pad: 0 };
++    let src = r.current_mtl();
++    cl.barrier();
++    if let Err(e) = cl.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&src, 0), None) {
++        log::warn!(target: "d3d", "frame trace snapshot: {e}");
++        return;
++    }
++    cl.barrier();
++    let id = Arc::as_ptr(r) as usize & 0xff_ffff;
++    let n = SHOT.load(Ordering::Relaxed);
++    let Some(d) = dir() else { return };
++    let path = format!("{d}/snaps-{n}/{seq:05}-{kind}-{id:06x}-{}x{}-f{}.raw", t.Width, t.Height, t.Format);
++    keep.push(src);
++    keep.push(rb.clone());
++    snaps.push(Snap { path, rb, row, pitch, h: t.Height as usize });
++}
++
++/// Call before each traced draw: snapshots the previous pass's targets when the bindings change.
++/// Returns Metal resources the caller must keep alive with the command list.
++pub unsafe fn pass_boundary(cl: &mut CommandList, st: &ContextState) -> Vec<Arc<MtlResource>> {
++    let mut keep = Vec::new();
++    if !active() {
++        return keep;
++    }
++    let rt0 = st.rtvs.first().and_then(|s| s.rtv.as_ref()).map(|r| r.resource.clone());
++    let ds = st.dsv.as_ref().map(|d| d.resource.clone());
++    let seq = SEQ.load(Ordering::Relaxed).saturating_sub(1); // this draw's event number
++    let same = |a: &Option<Arc<ResourceCore>>, b: &Option<Arc<ResourceCore>>| match (a, b) {
++        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
++        (None, None) => true,
++        _ => false,
++    };
++    let mut last = LAST.lock().unwrap();
++    if let Some((lrt, lds, lseq)) = last.as_ref() {
++        if !same(lrt, &rt0) || !same(lds, &ds) {
++            if let Some(r) = lrt {
++                snap_one(cl, r, "rt", *lseq, &mut keep);
++            }
++            if let Some(r) = lds {
++                snap_one(cl, r, "ds", *lseq, &mut keep);
++            }
++        }
++    }
++    *last = Some((rt0, ds, seq));
++    keep
++}
++
++fn write_snaps() {
++    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap());
++    let count = snaps.len();
++    for s in snaps {
++        if let Some(p) = std::path::Path::new(&s.path).parent() {
++            let _ = std::fs::create_dir_all(p);
++        }
++        if let Some(raw) = s.rb.cpu_bytes(0, s.pitch * s.h) {
++            let mut out = Vec::with_capacity(s.row * s.h);
++            for y in 0..s.h {
++                out.extend_from_slice(&raw[y * s.pitch..y * s.pitch + s.row]);
++            }
++            let _ = std::fs::write(&s.path, out);
++        }
++    }
++    log::info!(target: "d3d", "frame trace: {count} pass snapshots written");
++}
++
++fn snaps_on_present(frame: u64, ending: bool) {
++    if ending {
++        *LAST.lock().unwrap() = None;
++        WRITE_AT.store(frame + 6, Ordering::Relaxed);
++    } else if frame >= WRITE_AT.load(Ordering::Relaxed) {
++        WRITE_AT.store(u64::MAX, Ordering::Relaxed);
++        write_snaps();
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

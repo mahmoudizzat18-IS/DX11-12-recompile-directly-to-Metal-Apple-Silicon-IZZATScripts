@@ -1,0 +1,376 @@
+From ae4cc32f96eb60a658205582d4acb647e6a3306e Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 20:55:19 +0200
+Subject: [PATCH] win32-rt steam_api64: local ISteamRemoteStorage backed by
+ PORT_STEAM_LOCAL_SAVES folder
+
+---
+ crates/win32-rt/src/misc/steam_api64.rs       |  40 +++
+ .../src/misc/steam_api64/local_storage.rs     | 289 ++++++++++++++++++
+ 2 files changed, 329 insertions(+)
+ create mode 100644 crates/win32-rt/src/misc/steam_api64/local_storage.rs
+
+diff --git a/crates/win32-rt/src/misc/steam_api64.rs b/crates/win32-rt/src/misc/steam_api64.rs
+index 42e41cb2..52b6db01 100644
+--- a/crates/win32-rt/src/misc/steam_api64.rs
++++ b/crates/win32-rt/src/misc/steam_api64.rs
+@@ -34,6 +34,8 @@ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+ use std::sync::{LazyLock, Mutex, OnceLock};
+ 
++mod local_storage;
++
+ pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+ pub static ORDINALS: &[(u16, &str)] = &[];
+ 
+@@ -1036,7 +1038,44 @@ unsafe fn offline_client_singleton() -> *mut c_void {
+     addr as *mut c_void
+ }
+ 
++unsafe fn register_local_vtbl(slots: &[usize; 80]) -> *mut c_void {
++    register_vtbl_fns(slots)
++}
++
++/// Deliver completed local (non-Steam-client) async calls to registered CCallResult objects.
++unsafe fn run_local_call_results() {
++    let done: Vec<(u64, i32, Vec<u8>)> = std::mem::take(&mut *local_storage::PENDING.lock().unwrap());
++    for (handle, cb_id, payload) in done {
++        let matched: Vec<usize> = {
++            let mut mgr = CALLBACK_MGR.lock().unwrap();
++            let mut out = Vec::new();
++            mgr.call_results.retain(|&(cb, h)| {
++                if h == handle {
++                    out.push(cb);
++                    false
++                } else {
++                    true
++                }
++            });
++            out
++        };
++        log::debug!("steam local saves: call result {handle:#x} (cb {cb_id}) -> {} listener(s)", matched.len());
++        for cb_ptr in matched {
++            let vtbl = std::ptr::read_unaligned(cb_ptr as *const usize);
++            if vtbl > 0x10000 {
++                let run_call_result = std::ptr::read_unaligned(vtbl as *const usize);
++                if run_call_result != 0 {
++                    let _ = crate::call_guest8(run_call_result, cb_ptr as u64, payload.as_ptr() as u64, 0, handle, 0, 0, 0, 0);
++                }
++            }
++        }
++    }
++}
++
+ unsafe fn steam_interface_for_version(ver: &str) -> *mut c_void {
++    if local_storage::is_remote_storage(ver) && local_storage::root().is_some() {
++        return local_storage::interface();
++    }
+     if let Some(live) = query_native_interface(ver) {
+         return live;
+     }
+@@ -1162,6 +1201,7 @@ pub unsafe extern "win64" fn SteamAPI_IsSteamRunning() -> u8 {
+ }
+ 
+ pub unsafe extern "win64" fn SteamAPI_RunCallbacks() {
++    run_local_call_results();
+     let (lib, pipe) = {
+         let g = NATIVE_SESSION.lock().unwrap();
+         let Some(s) = g.as_ref() else {
+diff --git a/crates/win32-rt/src/misc/steam_api64/local_storage.rs b/crates/win32-rt/src/misc/steam_api64/local_storage.rs
+new file mode 100644
+index 00000000..d9a2f46f
+--- /dev/null
++++ b/crates/win32-rt/src/misc/steam_api64/local_storage.rs
+@@ -0,0 +1,289 @@
++//! IZZATscripts: local `ISteamRemoteStorage` (v012..v016 layout) backed by a folder.
++//!
++//! Enabled by `PORT_STEAM_LOCAL_SAVES=<dir>`. Games that keep their saves in Steam Cloud then read and write
++//! ordinary files in that folder instead of the Steam client's cloud quota, which is unavailable when a
++//! Windows-only app runs under Steam for Mac. Ownership checks are unaffected: `SteamAPI_Init`, `ISteamApps`
++//! and `ISteamUser` still go to the real Steam client.
++//!
++//! Slot order follows `isteamremotestorage.h`: 0 FileWrite, 1 FileRead, 2 FileWriteAsync, 3 FileReadAsync,
++//! 4 FileReadAsyncComplete, 5 FileForget, 6 FileDelete, 7 FileShare, 8 SetSyncPlatforms,
++//! 9..12 FileWriteStream{Open,WriteChunk,Close,Cancel}, 13 FileExists, 14 FilePersisted, 15 GetFileSize,
++//! 16 GetFileTimestamp, 17 GetSyncPlatforms, 18 GetFileCount, 19 GetFileNameAndSize, 20 GetQuota,
++//! 21 IsCloudEnabledForAccount, 22 IsCloudEnabledForApp, 23 SetCloudEnabledForApp; UGC and later slots return 0.
++
++use std::collections::HashMap;
++use std::ffi::{c_char, c_void, CStr, CString};
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{LazyLock, Mutex, OnceLock};
++
++const K_RESULT_OK: i32 = 1;
++const K_RESULT_FAIL: i32 = 2;
++const K_RESULT_FILE_NOT_FOUND: i32 = 9;
++pub(super) const CB_FILE_WRITE_ASYNC_COMPLETE: i32 = 1331;
++pub(super) const CB_FILE_READ_ASYNC_COMPLETE: i32 = 1332;
++const QUOTA_TOTAL: u64 = 1 << 30;
++
++static NEXT_CALL: AtomicU64 = AtomicU64::new(0x4C53_0000_0000_0001); // "LS" tag, never 0
++static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
++
++/// Completed local async calls waiting for `SteamAPI_RunCallbacks`: (handle, callback id, payload).
++pub(super) static PENDING: LazyLock<Mutex<Vec<(u64, i32, Vec<u8>)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
++static READS: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
++static STREAMS: LazyLock<Mutex<HashMap<u64, (String, Vec<u8>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
++static NAMES: LazyLock<Mutex<Vec<CString>>> = LazyLock::new(|| Mutex::new(Vec::new()));
++
++pub(super) fn root() -> Option<&'static PathBuf> {
++    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
++    ROOT.get_or_init(|| {
++        let dir = std::env::var_os("PORT_STEAM_LOCAL_SAVES").filter(|d| !d.is_empty()).map(PathBuf::from)?;
++        if let Err(e) = std::fs::create_dir_all(&dir) {
++            log::error!("steam local saves: cannot create {}: {e}", dir.display());
++            return None;
++        }
++        log::info!("steam local saves: ISteamRemoteStorage -> {}", dir.display());
++        eprintln!("[izz] Steam cloud saves stored locally in {}", dir.display());
++        Some(dir)
++    })
++    .as_ref()
++}
++
++pub(super) fn is_remote_storage(version: &str) -> bool {
++    version.starts_with("STEAMREMOTESTORAGE_INTERFACE_VERSION")
++}
++
++/// Map a Steam Cloud file name to a path under the save folder. Rejects absolute and parent components.
++fn path_for(name: *const c_char) -> Option<(String, PathBuf)> {
++    if name.is_null() {
++        return None;
++    }
++    let n = unsafe { CStr::from_ptr(name) }.to_string_lossy().replace('\\', "/");
++    let mut p = root()?.clone();
++    let mut any = false;
++    for part in n.split('/') {
++        if part.is_empty() || part == "." {
++            continue;
++        }
++        if part == ".." || part.contains(':') {
++            log::warn!("steam local saves: rejected file name {n:?}");
++            return None;
++        }
++        p.push(part);
++        any = true;
++    }
++    any.then_some((n, p))
++}
++
++fn write_file(name: *const c_char, data: &[u8]) -> bool {
++    let Some((n, p)) = path_for(name) else { return false };
++    if let Some(parent) = p.parent() {
++        let _ = std::fs::create_dir_all(parent);
++    }
++    let tmp = p.with_extension("izz-tmp");
++    let ok = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &p)).is_ok();
++    log::info!("steam local saves: write {n:?} ({} bytes) -> {}", data.len(), if ok { "ok" } else { "FAILED" });
++    ok
++}
++
++fn list() -> Vec<(String, u64)> {
++    let Some(r) = root() else { return Vec::new() };
++    let mut out = Vec::new();
++    let mut stack = vec![r.clone()];
++    while let Some(d) = stack.pop() {
++        let Ok(rd) = std::fs::read_dir(&d) else { continue };
++        for e in rd.flatten() {
++            let p = e.path();
++            let fname = e.file_name().to_string_lossy().into_owned();
++            if fname.starts_with("._") || fname.ends_with(".izz-tmp") {
++                continue;
++            }
++            match e.metadata() {
++                Ok(m) if m.is_dir() => stack.push(p),
++                Ok(m) => {
++                    if let Ok(rel) = p.strip_prefix(r) {
++                        out.push((rel.to_string_lossy().into_owned(), m.len()));
++                    }
++                }
++                Err(_) => {}
++            }
++        }
++    }
++    out.sort();
++    out
++}
++
++unsafe fn slice<'a>(p: *const c_void, n: i32) -> &'a [u8] {
++    if p.is_null() || n <= 0 {
++        &[]
++    } else {
++        std::slice::from_raw_parts(p as *const u8, n as usize)
++    }
++}
++
++unsafe extern "win64" fn file_write(_t: *mut c_void, name: *const c_char, data: *const c_void, n: i32) -> u8 {
++    write_file(name, slice(data, n)) as u8
++}
++unsafe extern "win64" fn file_read(_t: *mut c_void, name: *const c_char, out: *mut c_void, n: i32) -> i32 {
++    let Some((nm, p)) = path_for(name) else { return 0 };
++    let Ok(d) = std::fs::read(&p) else {
++        log::info!("steam local saves: read {nm:?} -> not found");
++        return 0;
++    };
++    let k = d.len().min(n.max(0) as usize);
++    if !out.is_null() {
++        std::ptr::copy_nonoverlapping(d.as_ptr(), out as *mut u8, k);
++    }
++    log::info!("steam local saves: read {nm:?} -> {k} bytes");
++    k as i32
++}
++unsafe extern "win64" fn file_write_async(_t: *mut c_void, name: *const c_char, data: *const c_void, n: u32) -> u64 {
++    let ok = write_file(name, slice(data, n as i32));
++    let h = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
++    let result = if ok { K_RESULT_OK } else { K_RESULT_FAIL };
++    PENDING.lock().unwrap().push((h, CB_FILE_WRITE_ASYNC_COMPLETE, result.to_le_bytes().to_vec()));
++    h
++}
++unsafe extern "win64" fn file_read_async(_t: *mut c_void, name: *const c_char, offset: u32, n: u32) -> u64 {
++    let h = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
++    let (result, data) = match path_for(name).and_then(|(_, p)| std::fs::read(p).ok()) {
++        Some(d) if (offset as usize) <= d.len() => {
++            let end = (offset as usize + n as usize).min(d.len());
++            (K_RESULT_OK, d[offset as usize..end].to_vec())
++        }
++        Some(_) => (K_RESULT_FAIL, Vec::new()),
++        None => (K_RESULT_FILE_NOT_FOUND, Vec::new()),
++    };
++    // RemoteStorageFileReadAsyncComplete_t { u64 hFileReadAsync; i32 eResult; u32 nOffset; u32 cubRead; } (24)
++    let mut payload = Vec::with_capacity(24);
++    payload.extend_from_slice(&h.to_le_bytes());
++    payload.extend_from_slice(&result.to_le_bytes());
++    payload.extend_from_slice(&offset.to_le_bytes());
++    payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
++    payload.extend_from_slice(&[0; 4]);
++    READS.lock().unwrap().insert(h, data);
++    PENDING.lock().unwrap().push((h, CB_FILE_READ_ASYNC_COMPLETE, payload));
++    h
++}
++unsafe extern "win64" fn file_read_async_complete(_t: *mut c_void, h: u64, out: *mut c_void, n: u32) -> u8 {
++    let Some(d) = READS.lock().unwrap().remove(&h) else { return 0 };
++    if d.len() > n as usize || out.is_null() {
++        return 0;
++    }
++    std::ptr::copy_nonoverlapping(d.as_ptr(), out as *mut u8, d.len());
++    1
++}
++unsafe extern "win64" fn file_forget(_t: *mut c_void, _name: *const c_char) -> u8 {
++    1
++}
++unsafe extern "win64" fn file_delete(_t: *mut c_void, name: *const c_char) -> u8 {
++    path_for(name).is_some_and(|(_, p)| std::fs::remove_file(p).is_ok()) as u8
++}
++unsafe extern "win64" fn ret_zero_u64(_t: *mut c_void) -> u64 {
++    0
++}
++unsafe extern "win64" fn ret_true(_t: *mut c_void) -> u8 {
++    1
++}
++unsafe extern "win64" fn stream_open(_t: *mut c_void, name: *const c_char) -> u64 {
++    let Some((n, _)) = path_for(name) else { return u64::MAX };
++    let h = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
++    STREAMS.lock().unwrap().insert(h, (n, Vec::new()));
++    h
++}
++unsafe extern "win64" fn stream_chunk(_t: *mut c_void, h: u64, data: *const c_void, n: i32) -> u8 {
++    match STREAMS.lock().unwrap().get_mut(&h) {
++        Some((_, buf)) => {
++            buf.extend_from_slice(slice(data, n));
++            1
++        }
++        None => 0,
++    }
++}
++unsafe extern "win64" fn stream_close(_t: *mut c_void, h: u64) -> u8 {
++    let Some((n, buf)) = STREAMS.lock().unwrap().remove(&h) else { return 0 };
++    let c = CString::new(n).unwrap_or_default();
++    write_file(c.as_ptr(), &buf) as u8
++}
++unsafe extern "win64" fn stream_cancel(_t: *mut c_void, h: u64) -> u8 {
++    STREAMS.lock().unwrap().remove(&h).is_some() as u8
++}
++unsafe extern "win64" fn file_exists(_t: *mut c_void, name: *const c_char) -> u8 {
++    path_for(name).is_some_and(|(_, p)| p.is_file()) as u8
++}
++unsafe extern "win64" fn get_file_size(_t: *mut c_void, name: *const c_char) -> i32 {
++    path_for(name).and_then(|(_, p)| std::fs::metadata(p).ok()).map_or(0, |m| m.len().min(i32::MAX as u64) as i32)
++}
++unsafe extern "win64" fn get_file_timestamp(_t: *mut c_void, name: *const c_char) -> i64 {
++    path_for(name)
++        .and_then(|(_, p)| std::fs::metadata(p).ok()?.modified().ok())
++        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++        .map_or(0, |d| d.as_secs() as i64)
++}
++unsafe extern "win64" fn get_sync_platforms(_t: *mut c_void, _name: *const c_char) -> i32 {
++    -1 // k_ERemoteStoragePlatformAll
++}
++unsafe extern "win64" fn get_file_count(_t: *mut c_void) -> i32 {
++    list().len() as i32
++}
++unsafe extern "win64" fn get_file_name_and_size(_t: *mut c_void, i: i32, size: *mut i32) -> *const c_char {
++    let files = list();
++    let Some((n, len)) = usize::try_from(i).ok().and_then(|i| files.into_iter().nth(i)) else {
++        if !size.is_null() {
++            size.write_unaligned(0);
++        }
++        return c"".as_ptr();
++    };
++    if !size.is_null() {
++        size.write_unaligned(len.min(i32::MAX as u64) as i32);
++    }
++    let c = CString::new(n).unwrap_or_default();
++    let p = c.as_ptr();
++    NAMES.lock().unwrap().push(c); // keep alive for the guest
++    p
++}
++unsafe extern "win64" fn get_quota(_t: *mut c_void, total: *mut u64, avail: *mut u64) -> u8 {
++    let used: u64 = list().iter().map(|(_, l)| *l).sum();
++    if !total.is_null() {
++        total.write_unaligned(QUOTA_TOTAL);
++    }
++    if !avail.is_null() {
++        avail.write_unaligned(QUOTA_TOTAL.saturating_sub(used));
++    }
++    1
++}
++unsafe extern "win64" fn set_cloud_enabled(_t: *mut c_void, _on: u8) {}
++unsafe extern "win64" fn ret_zero(_t: *mut c_void) -> u64 {
++    0
++}
++
++pub(super) unsafe fn interface() -> *mut c_void {
++    static INSTANCE: OnceLock<usize> = OnceLock::new();
++    *INSTANCE.get_or_init(|| {
++        let mut s = [ret_zero as *const () as usize; 80];
++        s[0] = file_write as *const () as usize;
++        s[1] = file_read as *const () as usize;
++        s[2] = file_write_async as *const () as usize;
++        s[3] = file_read_async as *const () as usize;
++        s[4] = file_read_async_complete as *const () as usize;
++        s[5] = file_forget as *const () as usize;
++        s[6] = file_delete as *const () as usize;
++        s[7] = ret_zero_u64 as *const () as usize;
++        s[8] = file_forget as *const () as usize; // SetSyncPlatforms -> true
++        s[9] = stream_open as *const () as usize;
++        s[10] = stream_chunk as *const () as usize;
++        s[11] = stream_close as *const () as usize;
++        s[12] = stream_cancel as *const () as usize;
++        s[13] = file_exists as *const () as usize;
++        s[14] = file_exists as *const () as usize; // FilePersisted
++        s[15] = get_file_size as *const () as usize;
++        s[16] = get_file_timestamp as *const () as usize;
++        s[17] = get_sync_platforms as *const () as usize;
++        s[18] = get_file_count as *const () as usize;
++        s[19] = get_file_name_and_size as *const () as usize;
++        s[20] = get_quota as *const () as usize;
++        s[21] = ret_true as *const () as usize;
++        s[22] = ret_true as *const () as usize;
++        s[23] = set_cloud_enabled as *const () as usize;
++        super::register_local_vtbl(&s) as usize
++    }) as *mut c_void
++}
+-- 
+2.54.0 (Apple Git-157)
+

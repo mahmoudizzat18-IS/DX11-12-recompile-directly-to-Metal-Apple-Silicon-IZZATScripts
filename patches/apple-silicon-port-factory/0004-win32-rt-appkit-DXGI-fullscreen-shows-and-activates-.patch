@@ -1,0 +1,31 @@
+From 786fec2323cc1ccd20b34c09d57f7e8c1363b6f7 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 20:17:47 +0200
+Subject: [PATCH] win32-rt appkit: DXGI fullscreen shows and activates a
+ never-shown window (as on Windows)
+
+---
+ crates/win32-rt/src/macos/appkit.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crates/win32-rt/src/macos/appkit.rs b/crates/win32-rt/src/macos/appkit.rs
+index 7f0239c0..664bacee 100644
+--- a/crates/win32-rt/src/macos/appkit.rs
++++ b/crates/win32-rt/src/macos/appkit.rs
+@@ -1052,6 +1052,13 @@ pub(super) fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_r
+             }
+             w.window.setLevel(NORMAL_LEVEL);
+             w.window.setFrame_display(fs_frame, true);
++            // IZZATscripts: DXGI fullscreen makes the window visible and foreground on Windows, so
++            // games that never call ShowWindow still appear. Do the same here.
++            if !w.window.isVisible() {
++                activate_app(&NSApplication::sharedApplication(mtm()));
++                w.window.makeKeyAndOrderFront(None);
++                log::info!("NSWindow for hwnd {hwnd:#x} shown by DXGI fullscreen (window number {})", w.window.windowNumber());
++            }
+             w.window.makeFirstResponder(Some(&w.view));
+             w.programmatic.set(false);
+             let actual = sync_layer_drawable_size(w);
+-- 
+2.54.0 (Apple Git-157)
+

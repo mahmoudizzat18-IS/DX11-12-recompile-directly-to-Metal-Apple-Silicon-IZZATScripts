@@ -1,0 +1,87 @@
+From ae1271d333c7ccc440efd996c0cc91945758a34b Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Mon, 21 Dec 2026 01:51:54 +0200
+Subject: [PATCH] D3D11: submit recorded work at render target changes after
+ 120 draws (GPU idled while the frame was recorded)
+
+---
+ crates/win32-rt/src/d3d11/context.rs | 35 ++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index e9cf4e6d..f421a9dc 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -231,6 +231,8 @@ pub struct ImmediateExec {
+     cached_gfx_indexed: bool,
+     rt_synced: bool,
+     rt_backings_sig: u64,
++    /// IZZATscripts: draws recorded since the last submission (see `exec_draw` early submit).
++    draws_since_flush: u32,
+     dyn_synced: bool,
+     bound_vbs_mask: u32,
+     /// Scratch buffers reused across draws to avoid per-draw `Vec` allocations.
+@@ -306,6 +308,7 @@ impl ImmediateExec {
+             cached_gfx_indexed: false,
+             rt_synced: false,
+             rt_backings_sig: 0,
++            draws_since_flush: 0,
+             dyn_synced: false,
+             bound_vbs_mask: 0,
+             scratch_barriers: Vec::with_capacity(16),
+@@ -553,6 +556,7 @@ impl ImmediateExec {
+         // Rejected lists own no GPU work. Keep resources through earlier
+         // submissions and never wait on or publish an invented query value.
+         let v = submitted.unwrap_or_else(|| self.queue.last_submitted());
++        self.draws_since_flush = 0;
+         self.cmdbuf_epoch = self.cmdbuf_epoch.wrapping_add(1);
+         let i = self.ring_idx;
+         self.ring_vals[i] = v;
+@@ -3793,6 +3797,27 @@ unsafe fn resolve_pending_pipeline_stats(rt: &mut QueryRuntime) {
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
++fn submit_draws() -> u32 {
++    static N: OnceLock<u32> = OnceLock::new();
++    *N.get_or_init(|| std::env::var("IZZ_SUBMIT_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(120))
++}
++
++/// Same signature `prepare_gfx_draw` keeps in `rt_backings_sig`.
++fn rt_signature(st: &ContextState) -> u64 {
++    let mut rt_sig = 0x517c_c1b7_2722_0a95u64;
++    for (i, slot) in st.rtvs.iter().enumerate() {
++        if let Some(rtv) = &slot.rtv {
++            let v = ((Arc::as_ptr(rtv) as u64) << 16) ^ rtv.resource.version.load(Ordering::Acquire);
++            mix_sig(&mut rt_sig, (i as u64) | (v << 4));
++        }
++    }
++    if let Some(dsv) = &st.dsv {
++        let v = ((Arc::as_ptr(dsv) as u64) << 16) ^ dsv.resource.version.load(Ordering::Acquire);
++        mix_sig(&mut rt_sig, 0x8000 | (v << 4));
++    }
++    rt_sig
++}
++
+ unsafe fn exec_draw(
+     device: &DeviceCore,
+     exec: &mut ImmediateExec,
+@@ -3809,6 +3834,16 @@ unsafe fn exec_draw(
+     if count == 0 || instances == 0 || st.vs.is_none() {
+         return Ok(false);
+     }
++    // IZZATscripts: early submit. ASPF otherwise only submits at Present / GetData / waits, so the GPU idles
++    // while the game records the whole frame (NSUNSC: ~10 ms of GPU idle per frame). Once enough draws are
++    // recorded, submit at the next render-target change, which is a render pass boundary anyway, so no pass
++    // gets split. IZZ_SUBMIT_DRAWS=0 disables it.
++    let n = submit_draws();
++    if live_state && n != 0 && exec.open && exec.draws_since_flush >= n && rt_signature(st) != exec.rt_backings_sig {
++        exec.flush();
++        exec.ensure_open()?;
++    }
++    exec.draws_since_flush = exec.draws_since_flush.saturating_add(1);
+     super::frame_trace::line(|| super::frame_trace::draw(
+         if indexed_start.is_some() { "DrawIndexed" } else { "Draw" }, st,
+         format!("n{count} inst{instances} start{} base{base_vertex}", indexed_start.unwrap_or(start_vertex)),
+-- 
+2.54.0 (Apple Git-157)
+

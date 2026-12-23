@@ -1,0 +1,76 @@
+{
+  "generated": "2026-12-19",
+  "note": "Pinned upstream commits. Clones live in /Volumes/IZZDEV/upstream (APFS image dev.sparsebundle). Upstream trees are never modified in place.",
+  "repositories": [
+    {
+      "name": "apple-silicon-port-factory",
+      "url": "https://github.com/mweinbach/apple-silicon-port-factory",
+      "commit": "b79e33ce0cab4ba80198b35bc43294872270f956",
+      "commit_date": "2026-12-19T03:40:14-05:00",
+      "license": "(MIT OR Apache-2.0) AND LGPL-2.1-or-later",
+      "role": "primary foundation (D3D12->Metal 4, DXIL->Metal, Win32 runtime, x86-64 interpreter/JIT/AOT)"
+    },
+    {
+      "name": "decanter",
+      "url": "https://github.com/arnavbonigala/decanter",
+      "commit": "d248e554d430b8c0b844cd409f4d3b158ebddd95",
+      "commit_date": "2026-12-10T12:06:45-08:00",
+      "license": "MIT",
+      "role": "CPU static recompiler reference + D3D12 Windows-reference conformance suite"
+    },
+    {
+      "name": "Recomp-Framework",
+      "url": "https://github.com/NightSightProductions/Recomp-Framework",
+      "commit": "71aa9fae79a0b9bcdca6d847e604cc7819c933ec",
+      "commit_date": "2026-12-18T03:48:18-05:00",
+      "license": "MIT",
+      "role": "SDK/project-generation reference; no D3D12 path"
+    },
+    {
+      "name": "wintomac",
+      "url": "https://github.com/Anant-Siwach/wintomac",
+      "commit": "5684ba9759883273f1de09672b11f6bd2cb559c3",
+      "commit_date": "2026-11-07T04:19:38+05:30",
+      "license": "MIT",
+      "role": "trace-JIT reference; D3D12 default path is vkd3d+MoltenVK (prohibited)"
+    },
+    {
+      "name": "native-port",
+      "url": "https://github.com/sstehniy/native-port",
+      "commit": "2501f9376658985b28198c7726f98b1a2ac9e7ec",
+      "commit_date": "2026-11-04T20:53:41+01:00",
+      "license": "GPL-2.0",
+      "role": "reference only (GPL-2.0, single game, CrossOver MSC at build time)"
+    },
+    {
+      "name": "DOOM-Eternal-Recomp",
+      "url": "https://github.com/NightSightProductions/DOOM-Eternal-Recomp",
+      "commit": "489ab6c71358d04a16530158a52957c137f58b18",
+      "commit_date": "2026-12-08T17:38:24-05:00",
+      "license": "MIT",
+      "role": "graphics engineering reference (Vulkan call-site rewrite to Metal)"
+    },
+    {
+      "name": "x64-mac-recomp",
+      "url": "https://github.com/Zertrox123/x64-mac-recomp",
+      "commit": "0d864e1f49b8615279013a5600d0e50d724b28aa",
+      "commit_date": "2026-12-15T16:42:56+01:00",
+      "license": "MIT",
+      "role": "CPU coverage reference; small D3D12 smoke path"
+    },
+    {
+      "name": "MacBeth",
+      "url": "https://github.com/pedroh77/MacBeth",
+      "commit": "cc0332618c096092729e6a18089bdc866dffa9cf",
+      "commit_date": "2026-12-18T21:55:18-03:00",
+      "license": "GPL-3.0",
+      "role": "reference only (GPL-3.0, 32-bit D3D9 Gamebryo)"
+    }
+  ],
+  "toolchain": {
+    "rustc": "1.100.1",
+    "zig": "0.17.1 (sha256 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d)",
+    "xcode": "27.2 (27B52)",
+    "apple_clang": "21.0.0"
+  }
+}

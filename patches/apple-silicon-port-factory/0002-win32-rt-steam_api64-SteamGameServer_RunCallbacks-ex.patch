@@ -1,0 +1,68 @@
+From 35592229b3fc9b581e088906a5c1c9163c1babd9 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 19:09:44 +0200
+Subject: [PATCH] win32-rt steam_api64: SteamGameServer_RunCallbacks export;
+ PORT_STEAM_REQUIRE_NATIVE disables offline shim
+
+---
+ crates/win32-rt/src/misc/steam_api64.rs | 27 ++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/crates/win32-rt/src/misc/steam_api64.rs b/crates/win32-rt/src/misc/steam_api64.rs
+index 7cf3629d..42e41cb2 100644
+--- a/crates/win32-rt/src/misc/steam_api64.rs
++++ b/crates/win32-rt/src/misc/steam_api64.rs
+@@ -1084,16 +1084,35 @@ pub unsafe extern "win64" fn SteamAPI_RestartAppIfNecessary(un_own_app_id: u32)
+     0
+ }
+ 
++/// IZZATscripts: `PORT_STEAM_REQUIRE_NATIVE=1` disables the offline shim. Initialization then succeeds only
++/// through the real macOS Steam client (genuine ownership check), and fails like Windows `SteamAPI_Init`
++/// does when Steam is not running.
++fn require_native_steam() -> bool {
++    std::env::var("PORT_STEAM_REQUIRE_NATIVE").is_ok_and(|v| v == "1")
++}
++
+ pub unsafe extern "win64" fn SteamAPI_Init() -> u8 {
+     let app_id = read_steam_appid();
+     let live = try_connect_native_steam(app_id);
++    if !live && require_native_steam() {
++        log::error!("steam_api64!SteamAPI_Init(app_id={app_id}) -> false (Steam for Mac not reachable; offline shim disabled)");
++        eprintln!("[izz] SteamAPI_Init failed: Steam for Mac is not running or not logged in (PORT_STEAM_REQUIRE_NATIVE=1)");
++        return 0;
++    }
+     log::info!(
+         "steam_api64!SteamAPI_Init(app_id={app_id}) -> true (mode={})",
+         if live { "native-ipc" } else { "offline-shim" }
+     );
++    if live {
++        eprintln!("[izz] SteamAPI_Init: connected to Steam for Mac (native-ipc), app_id={app_id}");
++    }
+     1
+ }
+ 
++/// Game-server callback pump. Games that never call `SteamGameServer_Init` (no game-server pipe) get no
++/// game-server callbacks, so this is a no-op, matching the Steamworks SDK in that state.
++pub unsafe extern "win64" fn SteamGameServer_RunCallbacks() {}
++
+ pub unsafe extern "win64" fn SteamAPI_InitSafe() -> u8 {
+     SteamAPI_Init()
+ }
+@@ -1103,7 +1122,13 @@ pub unsafe extern "win64" fn SteamAPI_InitFlat(err_msg: *mut u8) -> c_int {
+     if !err_msg.is_null() {
+         std::ptr::write_unaligned(err_msg, 0);
+     }
+-    let _ = SteamAPI_Init();
++    if SteamAPI_Init() == 0 {
++        if !err_msg.is_null() {
++            let msg = b"Steam for Mac is not running\0";
++            std::ptr::copy_nonoverlapping(msg.as_ptr(), err_msg, msg.len());
++        }
++        return 2; // k_ESteamAPIInitResult_NoSteamClient
++    }
+     0 // k_ESteamAPIInitResult_OK
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

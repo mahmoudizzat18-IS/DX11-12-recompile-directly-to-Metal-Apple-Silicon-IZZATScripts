@@ -1,0 +1,40 @@
+From f39995c25212bc27dcb34c7a5ab11981d4347cc6 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 01:02:11 +0200
+Subject: [PATCH] D3D11 frame trace: save each traced shader's DXBC
+
+---
+ crates/win32-rt/src/d3d11/frame_trace.rs | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/crates/win32-rt/src/d3d11/frame_trace.rs b/crates/win32-rt/src/d3d11/frame_trace.rs
+index a7857200..1c55a3b1 100644
+--- a/crates/win32-rt/src/d3d11/frame_trace.rs
++++ b/crates/win32-rt/src/d3d11/frame_trace.rs
+@@ -97,7 +97,23 @@ fn h(hash: u128) -> String {
+     format!("{:08x}", (hash >> 96) as u32)
+ }
+ 
++fn dump(stage: &str, b: &super::state::ShaderBlob) {
++    if let Some(d) = dir() {
++        let p = format!("{d}/shaders/{stage}-{}.dxbc", h(b.hash));
++        if !std::path::Path::new(&p).exists() {
++            let _ = std::fs::create_dir_all(format!("{d}/shaders"));
++            let _ = std::fs::write(&p, &b.bytecode);
++        }
++    }
++}
++
+ pub fn draw(kind: &str, st: &ContextState, args: String) -> String {
++    if let Some(v) = &st.vs {
++        dump("vs", v);
++    }
++    if let Some(p) = &st.ps {
++        dump("ps", p);
++    }
+     let mut s = format!("{kind} {args}");
+     let _ = write!(s, " vs={} ps={}", st.vs.as_ref().map_or("-".into(), |v| h(v.hash)), st.ps.as_ref().map_or("-".into(), |v| h(v.hash)));
+     if st.gs.is_some() {
+-- 
+2.54.0 (Apple Git-157)
+

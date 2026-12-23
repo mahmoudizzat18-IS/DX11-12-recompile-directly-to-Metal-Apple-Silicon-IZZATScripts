@@ -1,0 +1,35 @@
+From 2d8b1bc500fe2d71ee92176e64563514c86d1d44 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 20:31:40 +0200
+Subject: [PATCH] d3d12-metal native link: skip signature vertex inputs the
+ compiled shader does not read
+
+---
+ .../d3d12-metal/src/metal/pipeline/graphics/native.rs | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs b/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
+index 49f00b48..478385ff 100644
+--- a/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
++++ b/crates/d3d12-metal/src/metal/pipeline/graphics/native.rs
+@@ -594,10 +594,13 @@ pub(super) fn validate(
+     let mut attrs = 0u32;
+     let mut fetches = Vec::new();
+     for (name, element) in &contract.inputs {
+-        let attr = inputs
+-            .iter()
+-            .find(|a| a.name.eq_ignore_ascii_case(name))
+-            .ok_or_else(|| format!("missing reflected vertex attribute {name}"))?;
++        // IZZATscripts: a signature input the shader never reads is dropped from the compiled
++        // stage-in (DXBC declares it, the body does not use it). D3D ignores such an element, so
++        // there is nothing to fetch. Every reflected input is still checked below.
++        let Some(attr) = inputs.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else {
++            log::debug!("native graphics link: vertex input {name} unused by the compiled shader; not fetched");
++            continue;
++        };
+         fetches.push(Fetch::new(attr.attribute_index, element)?);
+         let bit = 1u32 << attr.attribute_index;
+         if attrs & bit != 0 {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,49 @@
+From 97b1e73b31b9b32f69511c817bc7e9911b7e523c Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 01:57:38 +0200
+Subject: [PATCH] D3D11: disable split render stage sync (depth write -> pixel
+ SRV race)
+
+---
+ crates/d3d12-metal/src/metal/cmdlist.rs | 7 +++++++
+ crates/win32-rt/src/d3d11/context.rs    | 6 +++++-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/crates/d3d12-metal/src/metal/cmdlist.rs b/crates/d3d12-metal/src/metal/cmdlist.rs
+index eb0d68b9..32cf2e81 100644
+--- a/crates/d3d12-metal/src/metal/cmdlist.rs
++++ b/crates/d3d12-metal/src/metal/cmdlist.rs
+@@ -380,6 +380,13 @@ impl CommandList {
+         Some(list)
+     }
+ 
++    /// IZZATscripts: turn per-consumer-stage split render sync on or off for this list. The D3D11 layer
++    /// turns it off: with it on, a render pass sampling a depth buffer the previous pass wrote can read it
++    /// before the write lands (tests/d3d11/06_depth_roundtrip, about half of runs).
++    pub fn set_render_split_stage_sync(&mut self, on: bool) {
++        self.opts.opt_render_split_stage_sync = on;
++    }
++
+     pub fn new(kind: ListType) -> Option<CommandList> {
+         let d = super::device()?;
+         let opts = CmdListOpts::from_env();
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index a9ef8c62..057bb0c4 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -253,7 +253,11 @@ impl ImmediateExec {
+         for _ in 0..ALLOC_RING {
+             allocs.push(CommandAllocator::new(ListType::Direct).ok_or("CommandAllocator::new failed")?);
+         }
+-        let cl = CommandList::new(ListType::Direct).ok_or("CommandList::new failed")?;
++        let mut cl = CommandList::new(ListType::Direct).ok_or("CommandList::new failed")?;
++        // IZZATscripts: split stage sync drops the depth-write -> pixel-SRV wait between passes (games
++        // that save/restore depth through a texture lose it: NSUNSC kunai over the hand). Opt back in
++        // with IZZ_D3D11_SPLIT_SYNC=1.
++        cl.set_render_split_stage_sync(std::env::var("IZZ_D3D11_SPLIT_SYNC").is_ok_and(|v| v == "1"));
+         let res_heaps = vec![
+             DescriptorHeap::new(heap_kind::CBV_SRV_UAV, RES_HEAP_CAP, true, "d3d11 res heap 0")?,
+             DescriptorHeap::new(heap_kind::CBV_SRV_UAV, RES_HEAP_CAP, true, "d3d11 res heap 1")?,
+-- 
+2.54.0 (Apple Git-157)
+

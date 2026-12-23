@@ -1,0 +1,36 @@
+From 06aa447a4874eeee19aa7a946c43b58de7aa401d Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sat, 19 Dec 2026 17:05:39 +0200
+Subject: [PATCH] d3d12-metal: order back-to-back CopyBufferRegion blits to the
+ same buffer (Windows semantics)
+
+---
+ crates/d3d12-metal/src/metal/cmdlist/copy.rs | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/crates/d3d12-metal/src/metal/cmdlist/copy.rs b/crates/d3d12-metal/src/metal/cmdlist/copy.rs
+index 4fdf1523..8030bab3 100644
+--- a/crates/d3d12-metal/src/metal/cmdlist/copy.rs
++++ b/crates/d3d12-metal/src/metal/cmdlist/copy.rs
+@@ -317,6 +317,18 @@ impl CommandList {
+             )
+         };
+         self.note_stage_ran(MTLStages::Blit);
++        // IZZATscripts: D3D12 applies back-to-back CopyBufferRegion calls in submission order even without
++        // a barrier between them (decanter t_copy: an overlapping second copy must win, as on Windows).
++        // Metal 4 encoders do not track hazards. Record the destination exactly like copy_texture_region
++        // does, so only a later blit that touches this buffer gets an encoder barrier; copies to unrelated
++        // buffers stay barrier-free.
++        let need_produced = !self.ib_tight_active()
++            || (dst.desc.Flags & crate::types::resource_flags::ALLOW_SIMULTANEOUS_ACCESS != 0);
++        if need_produced {
++            self.produced(MTLStages::Blit, MTLStages::All);
++        } else if touch[0] != 0 && !self.ib.ib_blit_dst.contains(&touch[0]) {
++            self.ib.ib_blit_dst.push(touch[0]);
++        }
+         Ok(())
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

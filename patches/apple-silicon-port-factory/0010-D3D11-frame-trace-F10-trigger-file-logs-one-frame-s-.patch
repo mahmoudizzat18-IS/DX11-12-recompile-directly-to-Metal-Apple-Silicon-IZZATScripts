@@ -1,0 +1,257 @@
+From 7a186db271656d3a9f3ad91a7f2ebfb58835d319 Mon Sep 17 00:00:00 2001
+From: IZZATscripts <noreply@localhost>
+Date: Sun, 20 Dec 2026 00:53:53 +0200
+Subject: [PATCH] D3D11 frame trace: F10 / trigger file logs one frame's
+ clears, copies, resolves, draws and state (IZZ_FRAME_TRACE)
+
+---
+ crates/win32-rt/src/d3d11/context.rs     |  16 +++
+ crates/win32-rt/src/d3d11/frame_trace.rs | 168 +++++++++++++++++++++++
+ crates/win32-rt/src/d3d11/mod.rs         |   1 +
+ crates/win32-rt/src/d3d11/swapchain.rs   |   2 +
+ 4 files changed, 187 insertions(+)
+ create mode 100644 crates/win32-rt/src/d3d11/frame_trace.rs
+
+diff --git a/crates/win32-rt/src/d3d11/context.rs b/crates/win32-rt/src/d3d11/context.rs
+index dfac6dc3..59c0f3ae 100644
+--- a/crates/win32-rt/src/d3d11/context.rs
++++ b/crates/win32-rt/src/d3d11/context.rs
+@@ -1703,6 +1703,17 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
+         log::warn!(target: "d3d", "d3d11 ensure_open failed: {e}");
+         return;
+     }
++    if super::frame_trace::active() {
++        use super::frame_trace::{line, res};
++        match cmd {
++            RecordedCmd::ClearRtv { rtv, color, .. } => line(|| format!("ClearRTV {} {color:?}", res(&rtv.resource))),
++            RecordedCmd::ClearDsv { dsv, flags, depth, stencil, .. } => line(|| format!("ClearDSV {} flags{flags:#x} depth{depth} stencil{stencil}", res(&dsv.resource))),
++            RecordedCmd::CopyResource { dst, src } => line(|| format!("CopyResource {} <- {}", res(dst), res(src))),
++            RecordedCmd::CopySubresourceRegion { dst, dst_sub, src, src_sub, .. } => line(|| format!("CopySubresourceRegion {}[{dst_sub}] <- {}[{src_sub}]", res(dst), res(src))),
++            RecordedCmd::ResolveSubresource { dst, dst_sub, src, src_sub, format } => line(|| format!("Resolve {}[{dst_sub}] <- {}[{src_sub}] fmt{format}", res(dst), res(src))),
++            _ => {}
++        }
++    }
+     match cmd {
+         RecordedCmd::ClearRtv { rtv, color, rects } => {
+             match rtv.target_view() {
+@@ -3764,6 +3775,10 @@ unsafe fn exec_draw(
+     if count == 0 || instances == 0 || st.vs.is_none() {
+         return Ok(false);
+     }
++    super::frame_trace::line(|| super::frame_trace::draw(
++        if indexed_start.is_some() { "DrawIndexed" } else { "Draw" }, st,
++        format!("n{count} inst{instances} start{} base{base_vertex}", indexed_start.unwrap_or(start_vertex)),
++    ));
+ 
+     let so_layout = st.gs.as_ref().and_then(|g| g.stream_output.as_ref());
+     let rasterization_disabled = !allow_rasterization || so_layout.is_some_and(|so| so.rasterization_disabled);
+@@ -4142,6 +4157,7 @@ unsafe fn exec_dispatch(
+     y: u32,
+     z: u32,
+ ) -> Result<(), String> {
++    super::frame_trace::line(|| format!("Dispatch {x}x{y}x{z} cs={}", st.cs.is_some()));
+     if x == 0 || y == 0 || z == 0 {
+         return Ok(());
+     }
+diff --git a/crates/win32-rt/src/d3d11/frame_trace.rs b/crates/win32-rt/src/d3d11/frame_trace.rs
+new file mode 100644
+index 00000000..a7857200
+--- /dev/null
++++ b/crates/win32-rt/src/d3d11/frame_trace.rs
+@@ -0,0 +1,168 @@
++//! IZZATscripts frame trace (diagnostics only). With `IZZ_FRAME_TRACE=<dir>` set, pressing F10 in the game
++//! (or creating `<dir>/trigger`) logs every clear, copy, resolve, draw and dispatch of the next frame, in
++//! execution order, to `<dir>/frame-N.txt`: targets, depth view and flags, depth/stencil/raster/blend state,
++//! shaders and the textures each draw reads. Off (one OnceLock read per call) when unset.
++
++use super::context::ContextState;
++use super::resources::{ResourceCore, ResourceKind};
++use std::fmt::Write as _;
++use std::io::Write as _;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
++
++#[link(name = "CoreGraphics", kind = "framework")]
++extern "C" {
++    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
++}
++
++fn dir() -> Option<&'static str> {
++    static D: OnceLock<Option<String>> = OnceLock::new();
++    D.get_or_init(|| std::env::var("IZZ_FRAME_TRACE").ok().filter(|v| !v.is_empty())).as_deref()
++}
++
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++static PHASE: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 armed (next present starts), 2 tracing, 3 wait key release
++static SHOT: AtomicU32 = AtomicU32::new(0);
++static OUT: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
++static SEQ: AtomicU32 = AtomicU32::new(0);
++
++#[inline]
++pub fn active() -> bool {
++    ACTIVE.load(Ordering::Relaxed)
++}
++
++fn f10() -> bool {
++    unsafe { CGEventSourceKeyState(0, 0x6D) }
++}
++
++/// Called once per swapchain present (frame boundary).
++pub fn on_present(frame: u64) {
++    let Some(d) = dir() else { return };
++    match PHASE.load(Ordering::Relaxed) {
++        0 => {
++            let trig = format!("{d}/trigger");
++            if f10() || std::fs::remove_file(&trig).is_ok() {
++                let n = SHOT.fetch_add(1, Ordering::Relaxed) + 1;
++                let _ = std::fs::create_dir_all(d);
++                let path = format!("{d}/frame-{n}.txt");
++                if let Ok(f) = std::fs::File::create(&path) {
++                    let mut w = std::io::BufWriter::new(f);
++                    let _ = writeln!(w, "# IZZATscripts D3D11 frame trace, frame after present #{frame}");
++                    *OUT.lock().unwrap() = Some(w);
++                    SEQ.store(0, Ordering::Relaxed);
++                    ACTIVE.store(true, Ordering::Release);
++                    PHASE.store(2, Ordering::Relaxed);
++                    log::info!(target: "d3d", "frame trace: recording next frame -> {path}");
++                }
++            }
++        }
++        2 => {
++            ACTIVE.store(false, Ordering::Release);
++            if let Some(mut w) = OUT.lock().unwrap().take() {
++                let _ = writeln!(w, "# end of frame (present #{frame}), {} events", SEQ.load(Ordering::Relaxed));
++                let _ = w.flush();
++            }
++            log::info!(target: "d3d", "frame trace: frame written");
++            PHASE.store(3, Ordering::Relaxed);
++        }
++        3 if !f10() => PHASE.store(0, Ordering::Relaxed),
++        _ => {}
++    }
++}
++
++pub fn line(text: impl FnOnce() -> String) {
++    if !active() {
++        return;
++    }
++    if let Some(w) = OUT.lock().unwrap().as_mut() {
++        let n = SEQ.fetch_add(1, Ordering::Relaxed);
++        let _ = writeln!(w, "{n:05} {}", text());
++    }
++}
++
++pub fn res(r: &Arc<ResourceCore>) -> String {
++    let id = Arc::as_ptr(r) as usize & 0xff_ffff;
++    match &r.kind {
++        ResourceKind::Buffer(b) => format!("buf#{id:06x}({}B)", b.ByteWidth),
++        ResourceKind::Texture1D(t) => format!("t1d#{id:06x}({} fmt{})", t.Width, t.Format),
++        ResourceKind::Texture2D(t) => format!(
++            "t2d#{id:06x}({}x{} fmt{} mips{} arr{} ms{} bind{:#x})",
++            t.Width, t.Height, t.Format, t.MipLevels, t.ArraySize, t.SampleDesc.Count, t.BindFlags
++        ),
++        ResourceKind::Texture3D(t) => format!("t3d#{id:06x}({}x{}x{} fmt{})", t.Width, t.Height, t.Depth, t.Format),
++    }
++}
++
++fn h(hash: u128) -> String {
++    format!("{:08x}", (hash >> 96) as u32)
++}
++
++pub fn draw(kind: &str, st: &ContextState, args: String) -> String {
++    let mut s = format!("{kind} {args}");
++    let _ = write!(s, " vs={} ps={}", st.vs.as_ref().map_or("-".into(), |v| h(v.hash)), st.ps.as_ref().map_or("-".into(), |v| h(v.hash)));
++    if st.gs.is_some() {
++        s.push_str(" +gs");
++    }
++    if st.hs.is_some() {
++        s.push_str(" +tess");
++    }
++    s.push_str(" rt=[");
++    for (i, slot) in st.rtvs.iter().enumerate() {
++        if let Some(r) = &slot.rtv {
++            let _ = write!(s, "{i}:{} vfmt{} ", res(&r.resource), r.desc.Format);
++        }
++    }
++    s.push(']');
++    match &st.dsv {
++        Some(d) => {
++            let _ = write!(s, " dsv={} vfmt{} ro{:#x}", res(&d.resource), d.desc.Format, d.desc.Flags);
++        }
++        None => s.push_str(" dsv=-"),
++    }
++    match &st.ds_state {
++        Some(ds) => {
++            let d = &ds.desc;
++            let _ = write!(
++                s,
++                " depth(en{} wr{} fn{}) stencil(en{} rm{:#x} wm{:#x} f[{} {} {} {}] b[{} {} {} {}]) sref{}",
++                d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask, d.StencilWriteMask,
++                d.FrontFace.StencilFailOp, d.FrontFace.StencilDepthFailOp, d.FrontFace.StencilPassOp, d.FrontFace.StencilFunc,
++                d.BackFace.StencilFailOp, d.BackFace.StencilDepthFailOp, d.BackFace.StencilPassOp, d.BackFace.StencilFunc,
++                st.stencil_ref
++            );
++        }
++        None => s.push_str(" depth(default)"),
++    }
++    match &st.rast {
++        Some(r) => {
++            let d = &r.desc0;
++            let _ = write!(
++                s,
++                " rs(fill{} cull{} ccw{} bias{} sbias{} clamp{} clip{} msaa{})",
++                d.FillMode, d.CullMode, d.FrontCounterClockwise, d.DepthBias, d.SlopeScaledDepthBias, d.DepthBiasClamp,
++                d.DepthClipEnable, d.MultisampleEnable
++            );
++        }
++        None => s.push_str(" rs(default)"),
++    }
++    if let Some(b) = &st.blend {
++        let t = &b.desc0.RenderTarget[0];
++        let _ = write!(
++            s,
++            " blend(a2c{} en{} {}/{}/{} {}/{}/{} wm{:#x})",
++            b.desc0.AlphaToCoverageEnable, t.BlendEnable, t.SrcBlend, t.DestBlend, t.BlendOp, t.SrcBlendAlpha,
++            t.DestBlendAlpha, t.BlendOpAlpha, t.RenderTargetWriteMask
++        );
++    }
++    if let Some(v) = st.viewports.first() {
++        let _ = write!(s, " vp({}x{}+{},{} z{}-{})", v.Width, v.Height, v.TopLeftX, v.TopLeftY, v.MinDepth, v.MaxDepth);
++    }
++    s.push_str(" ps_srv=[");
++    for (i, slot) in st.ps_bind.srvs.iter().enumerate() {
++        if let Some(v) = &slot.srv {
++            let _ = write!(s, "{i}:{} vfmt{} ", res(&v.resource), v.desc.Format);
++        }
++    }
++    s.push(']');
++    s
++}
+diff --git a/crates/win32-rt/src/d3d11/mod.rs b/crates/win32-rt/src/d3d11/mod.rs
+index 1c8e234f..cb319eed 100644
+--- a/crates/win32-rt/src/d3d11/mod.rs
++++ b/crates/win32-rt/src/d3d11/mod.rs
+@@ -6,6 +6,7 @@
+ 
+ pub mod com;
+ pub mod context;
++pub mod frame_trace;
+ pub mod device;
+ mod layer102;
+ pub use layer102::{D3D11CoreCreateLayeredDevice, D3D11CoreGetLayeredDeviceSize};
+diff --git a/crates/win32-rt/src/d3d11/swapchain.rs b/crates/win32-rt/src/d3d11/swapchain.rs
+index 80dc6f8e..70b25949 100644
+--- a/crates/win32-rt/src/d3d11/swapchain.rs
++++ b/crates/win32-rt/src/d3d11/swapchain.rs
+@@ -416,6 +416,8 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+                 Obj::get(b0).core.replace_mtl(next_mtl.clone());
+             }
+             let n = s.presents.fetch_add(1, Ordering::AcqRel) + 1;
++            // IZZATscripts: F10 frame trace (IZZ_FRAME_TRACE).
++            super::frame_trace::on_present(n.into());
+             if fstats.draws >= 256 {
+                 log::info!(
+                     target: "d3d",
+-- 
+2.54.0 (Apple Git-157)
+
