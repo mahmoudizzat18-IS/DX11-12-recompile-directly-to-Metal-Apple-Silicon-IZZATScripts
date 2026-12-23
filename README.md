@@ -68,7 +68,7 @@ cd DX11-12-recompile-directly-to-Metal-Apple-Silicon-IZZATScripts
 ```
 
 **3. Build everything.** This downloads the runtime, applies the patches and builds it. If it stops, run it again; it
-continues where it left off.
+continues where it left off. Building took about 30 minutes on an M4 Max, plus the downloads.
 
 ```bash
 tools/bootstrap.sh

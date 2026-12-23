@@ -22,7 +22,7 @@ echo "$EXE" > "$C/Resources/launch.conf"
 if [ -n "$(find "$GAME" -iname 'steam_api*.dll' ! -name '._*' -print -quit)" ]; then echo steam >> "$C/Resources/launch.conf"; fi
 
 echo "icon…"
-"$IZZ_DEV/venv/bin/python" -I "$ROOT/tools/macapp/pe_icon.py" "$GAME/$EXE" "$TMP/game.ico" >/dev/null
+if "$IZZ_DEV/venv/bin/python" -I "$ROOT/tools/macapp/pe_icon.py" "$GAME/$EXE" "$TMP/game.ico" >/dev/null 2>&1; then
 sips -s format png "$TMP/game.ico" --out "$TMP/game.png" >/dev/null
 mkdir -p "$TMP/icon.iconset"
 for s in 16 32 128 256 512; do
@@ -30,6 +30,7 @@ for s in 16 32 128 256 512; do
   sips -z $((s*2)) $((s*2)) "$TMP/game.png" --out "$TMP/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$TMP/icon.iconset" -o "$C/Resources/AppIcon.icns"
+else echo "  no icon in $EXE, using the default one"; fi
 
 ID="com.izzatscripts.$(echo "$NAME" | tr -cd 'A-Za-z0-9' | head -c 40)"
 cat > "$C/Info.plist" <<PLIST
